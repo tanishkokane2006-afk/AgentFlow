@@ -1,0 +1,81 @@
+from dataclasses import dataclass
+import os
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+load_dotenv(PROJECT_ROOT / ".env")
+
+
+def _get_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def _get_list(name: str, default: list[str]) -> list[str]:
+    raw = os.getenv(name)
+    if not raw or not raw.strip():
+        return default
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
+@dataclass(frozen=True)
+class Settings:
+    mongodb_uri: str
+    mongodb_db_name: str
+    ollama_base_url: str
+    ollama_model: str
+    ollama_embed_model: str
+    ollama_timeout_seconds: int
+    agent_max_steps: int
+    vector_store_path: Path
+    api_host: str
+    api_port: int
+    cors_origins: list[str]
+
+
+def get_settings() -> Settings:
+    default_vs = PROJECT_ROOT / "backend" / "data" / "vector_store.json"
+    vs_raw = os.getenv("VECTOR_STORE_PATH", "").strip()
+    vs_path = Path(vs_raw) if vs_raw else default_vs
+    if not vs_path.is_absolute():
+        vs_path = PROJECT_ROOT / vs_path
+
+    # Support either explicit OLLAMA_BASE_URL or standard OLLAMA_HOST fallback
+    ollama_url = os.getenv("OLLAMA_BASE_URL", "").strip()
+    if not ollama_url:
+        ollama_host = os.getenv("OLLAMA_HOST", "").strip()
+        if ollama_host:
+            ollama_url = (
+                ollama_host
+                if ollama_host.startswith(("http://", "https://"))
+                else f"http://{ollama_host}"
+            )
+        else:
+            ollama_url = "http://127.0.0.1:11434"
+
+    return Settings(
+        mongodb_uri=os.getenv("MONGODB_URI", "").strip() or "mongodb://127.0.0.1:27017",
+        mongodb_db_name=os.getenv("MONGODB_DB_NAME", "").strip() or "agentflow",
+        ollama_base_url=ollama_url.rstrip("/"),
+        ollama_model=os.getenv("OLLAMA_MODEL", "").strip() or "qwen2.5:3b",
+        ollama_embed_model=os.getenv("OLLAMA_EMBED_MODEL", "").strip() or "nomic-embed-text",
+        ollama_timeout_seconds=_get_int("OLLAMA_TIMEOUT_SECONDS", 60),
+        agent_max_steps=_get_int("AGENT_MAX_STEPS", 8),
+        vector_store_path=vs_path,
+        api_host=os.getenv("API_HOST", "").strip() or "127.0.0.1",
+        api_port=_get_int("API_PORT", 8000),
+        cors_origins=_get_list(
+            "CORS_ORIGINS",
+            ["http://localhost:5173", "http://127.0.0.1:5173"],
+        ),
+    )
+
+
+settings = get_settings()
