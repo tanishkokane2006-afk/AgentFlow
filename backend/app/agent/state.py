@@ -10,6 +10,11 @@ class AgentState(TypedDict, total=False):
     task_id: str
     session_id: str
     user_prompt: str
+    intent: str
+    required_tools: list[str]
+    inline_emails: list[str]
+    router_retries: int
+    empty_result_retries: int
     plan: list[str]
     messages: Annotated[list[BaseMessage], add_messages]
     step_count: int

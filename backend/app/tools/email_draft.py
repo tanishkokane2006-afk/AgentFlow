@@ -99,6 +99,11 @@ class EmailDraftInput(BaseModel):
 
 @tool("email_draft", args_schema=EmailDraftInput)
 def email_draft_tool(recipients: list[str], subject: str, body: str) -> str:
-    """Create an email DRAFT only (never sends emails). Drafts require human approval before finalizing."""
+    """WHEN TO USE: Whenever the user asks to draft, write, send, email, or reach out by email
+    to a candidate or address. Creates an email DRAFT only (never sends emails) and
+    automatically pauses for human approval.
+    WHEN NOT TO USE: Do NOT use for read-only lookups (use mongo_query) or policy questions
+    (use document_search). Do NOT invent recipient email addresses.
+    """
     payload = build_email_draft(recipients=recipients, subject=subject, body=body)
     return json.dumps(payload)

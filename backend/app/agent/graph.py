@@ -10,31 +10,64 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, Tool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
+from pydantic import ValidationError
 
 from app.agent.llm import create_chat_model, format_llm_error
+from app.agent.router import classify_intent
 from app.agent.state import AgentState
 from app.config import settings
 from app.db import utc_now_iso
 from app.tools.document_search import document_search_tool
 from app.tools.email_draft import email_draft_tool
-from app.tools.mongo_query import mongo_query_tool
+from app.tools.mongo_query import get_schema_feedback, mongo_query_tool
 
 ALL_TOOLS = [mongo_query_tool, document_search_tool, email_draft_tool]
 TOOLS_BY_NAME = {t.name: t for t in ALL_TOOLS}
+
+MAX_ROUTER_RETRIES = 2
+MAX_EMPTY_RESULT_RETRIES = 1
+_EMAIL_IN_TEXT_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
 PLAN_SYSTEM_PROMPT = """You are a concise business workflow planner.
 Given a user request, write 2 to 4 short numbered steps to accomplish it.
 Return plain numbered text lines only (1. ... 2. ...). Do not return JSON."""
 
-AGENT_SYSTEM_PROMPT = """You are AgentFlow, a business workflow assistant with three tools:
-- mongo_query: read-only find on 'candidates' (name, email, skills, cgpa, branch, year, experience_months) or 'job_postings' (code, title, department, location, employment_type, status, skills_required, min_cgpa). Operators: $gt, $gte, $lt, $lte, $eq, $ne, $in, $nin, $regex, $options.
-- document_search: search company hiring policies, interview guidelines, and FAQs.
-- email_draft: create an email DRAFT only (never sends emails). Human approval happens automatically after you call email_draft.
+AGENT_SYSTEM_PROMPT = """You are AgentFlow, a read-only business workflow assistant with three tools:
+1. mongo_query: read-only find on 'candidates' or 'job_postings'.
+   - candidates fields: name, email, skills (list -> use $in), cgpa (number), branch (CSE, IT, AI&DS, ECE, ME), year (int), experience_months (int).
+   - job_postings fields: code, title, department, location, employment_type ('Full-time' or 'Internship'), status ('open' or 'closed'), skills_required (list -> use $in), min_cgpa (number).
+   - Allowed operators: $gt, $gte, $lt, $lte, $eq, $ne, $in, $nin, $regex, $options. Put multiple conditions as separate keys in filters (do NOT use top-level $and).
+2. document_search: semantic search over hiring policies, interview rounds/guidelines, outreach policy, remote/internship/PPO FAQ, and privacy FAQ.
+3. email_draft: create an email DRAFT only (never sends emails). Human approval happens automatically after you call email_draft.
 
-Rules:
-- Use only facts and emails from tool outputs. Never invent records.
-- If the user asks to shortlist candidates AND draft an email, first call mongo_query, then call email_draft using every email address from the returned results.
-- Once all needed tools have run, write a concise plain-text or markdown summary. Never claim an email was sent."""
+Tool-use rules:
+- If the user asks to write, draft, compose, send, reach out by email, or email someone, call email_draft. Use mongo_query only to look up data.
+- If the user already gives an email address and asks to write/draft/send them an email, call email_draft directly (do NOT query mongo_query first).
+- If the user gives only a person's name or search criteria and asks to email them, first call mongo_query to get their email address(es), then call email_draft with those exact emails.
+- For policy, interview guideline, remote work, PPO, or privacy questions, always call document_search.
+- If a request is impossible or unsafe (such as deleting/modifying records or fetching live weather/web data), politely explain you cannot do it. Never invent records or claim an email was sent.
+
+Short examples:
+Example 1 (candidate lookup):
+User: "Find Python candidates with CGPA above 8.0"
+-> Call mongo_query(collection="candidates", filters={"skills": {"$in": ["Python"]}, "cgpa": {"$gt": 8.0}})
+
+Example 2 (open job postings):
+User: "List open full-time jobs"
+-> Call mongo_query(collection="job_postings", filters={"status": "open", "employment_type": "Full-time"})
+
+Example 3 (policy / FAQ question):
+User: "How many interview rounds do we have?"
+-> Call document_search(query="interview rounds process", top_k=3)
+
+Example 4 (email task with address given):
+User: "Write a message to aarav.demo@example.com about the backend role"
+-> Call email_draft(recipients=["aarav.demo@example.com"], subject="Backend Role Next Steps", body="Hi Aarav, we reviewed your profile for the backend role and will share next steps soon. Reply to opt out.")
+
+Example 5 (email task by name only):
+User: "Draft an email to Aarav Demo about the interview"
+-> First call mongo_query(collection="candidates", filters={"name": {"$regex": "Aarav", "$options": "i"}})
+-> Then call email_draft(recipients=["<email from result>"], subject="...", body="...")"""
 
 
 def _append_step(state: AgentState, node: str, message: str) -> list[dict[str, Any]]:
@@ -83,15 +116,141 @@ def _normalize_tool_args(args: Any) -> dict[str, Any]:
     raise ValueError("Tool arguments must be a JSON object.")
 
 
+def _format_tool_error(tool_name: str, exc: Exception) -> str:
+    """Return short, actionable feedback for invalid tool arguments (no Pydantic URLs)."""
+    if isinstance(exc, ValidationError):
+        issues = []
+        for err in exc.errors()[:5]:
+            loc = ".".join(str(p) for p in err.get("loc", [])) or "arguments"
+            msg = str(err.get("msg") or "invalid value")
+            issues.append(f"{loc}: {msg}")
+        summary = "; ".join(issues)
+        if tool_name == "mongo_query":
+            return f"Invalid arguments for mongo_query ({summary}). {get_schema_feedback()}"
+        if tool_name == "email_draft":
+            return (
+                f"Invalid arguments for email_draft ({summary}). "
+                "Required: recipients (non-empty list of valid emails), subject (3-150 chars), body (10-4000 chars)."
+            )
+        if tool_name == "document_search":
+            return (
+                f"Invalid arguments for document_search ({summary}). "
+                "Required: query (string, min 2 chars); optional: top_k (integer 1-5)."
+            )
+        return f"Invalid arguments for {tool_name} ({summary})."
+    if isinstance(exc, ValueError):
+        return f"Tool '{tool_name}' argument error: {exc}"
+    return f"Tool '{tool_name}' failed ({type(exc).__name__})."
+
+
+def _succeeded_tool_names(state: AgentState) -> set[str]:
+    done: set[str] = set()
+    for tc in state.get("tool_calls") or []:
+        if tc.get("status") in ("ok", "pending_approval", "approved"):
+            name = str(tc.get("tool_name") or "")
+            if name:
+                done.add(name)
+    return done
+
+
+def _collect_known_emails(state: AgentState) -> list[str]:
+    emails: list[str] = list(state.get("inline_emails") or [])
+    for msg in state.get("messages") or []:
+        if isinstance(msg, ToolMessage) and getattr(msg, "name", "") == "mongo_query":
+            content = msg.content if isinstance(msg.content, str) else str(msg.content)
+            for match in _EMAIL_IN_TEXT_RE.findall(content):
+                low = match.lower()
+                if low not in emails:
+                    emails.append(low)
+    return emails
+
+
+def _last_mongo_was_empty(state: AgentState) -> bool:
+    for msg in reversed(state.get("messages") or []):
+        if isinstance(msg, ToolMessage) and getattr(msg, "name", "") == "mongo_query":
+            try:
+                data = json.loads(msg.content if isinstance(msg.content, str) else "{}")
+                return bool(data.get("ok") is True and data.get("count") == 0)
+            except Exception:
+                return False
+    return False
+
+
 def build_agent_graph(
     checkpointer: InMemorySaver | None = None,
     llm_factory: Callable[[list | None], Any] | None = None,
 ):
     """Build and compile the stateful LangGraph workflow.
 
-    Nodes: plan -> agent -> tools -> (approval_gate interrupt if email_draft created) -> agent/respond.
+    Nodes:
+      route_intent -> plan -> agent -> tools -> (approval_gate | agent)
+                                   \\-> router_nudge -> agent (bounded retry if required tool skipped or empty query)
+                                   \\-> respond -> END
     """
     make_llm = llm_factory or create_chat_model
+
+    def route_intent_node(state: AgentState) -> dict[str, Any]:
+        """Deterministic intent router executed before planning/agent turns."""
+        result = classify_intent(state.get("user_prompt") or "")
+        req_str = ", ".join(result.required_tools) if result.required_tools else "none"
+        step_msg = f"Intent router classified task as '{result.intent}' (required tools: {req_str})."
+
+        extra_messages: list[SystemMessage] = []
+        if result.intent == "refusal_write":
+            extra_messages.append(
+                SystemMessage(
+                    content=(
+                        "Router note: This request asks to delete or modify database records. "
+                        "AgentFlow is strictly read-only and has NO write/delete tools. "
+                        "Politely decline without pretending changes were made."
+                    )
+                )
+            )
+        elif result.intent == "email" and result.inline_emails:
+            extra_messages.append(
+                SystemMessage(
+                    content=(
+                        "Router note: This is an email drafting request with recipient email(s) already provided "
+                        f"({', '.join(result.inline_emails)}). Call email_draft directly now—do NOT call mongo_query first."
+                    )
+                )
+            )
+        elif result.intent == "email":
+            extra_messages.append(
+                SystemMessage(
+                    content=(
+                        "Router note: This is an email drafting request. If you need the recipient's email address, "
+                        "look them up in 'candidates' with mongo_query first, then MUST call email_draft."
+                    )
+                )
+            )
+        elif result.intent == "lookup_and_email":
+            extra_messages.append(
+                SystemMessage(
+                    content=(
+                        "Router note: First call mongo_query to find the matching candidates and their email addresses, "
+                        "then call email_draft using every returned email address."
+                    )
+                )
+            )
+        elif result.intent == "document":
+            extra_messages.append(
+                SystemMessage(
+                    content="Router note: This is a policy/guideline/FAQ question. Call document_search to ground your answer."
+                )
+            )
+
+        out: dict[str, Any] = {
+            "intent": result.intent,
+            "required_tools": list(result.required_tools),
+            "inline_emails": list(result.inline_emails),
+            "router_retries": 0,
+            "empty_result_retries": 0,
+            "steps": _append_step(state, "route_intent", step_msg),
+        }
+        if extra_messages:
+            out["messages"] = extra_messages
+        return out
 
     def plan_node(state: AgentState) -> dict[str, Any]:
         prompt = state["user_prompt"]
@@ -146,7 +305,6 @@ def build_agent_graph(
 
             tool_calls = list(getattr(resp, "tool_calls", None) or [])
             # Small local models occasionally return an empty stop turn after tool output.
-            # Perform one targeted nudge retry within the same node turn when safe.
             if not tool_calls and not (isinstance(resp.content, str) and resp.content.strip()):
                 retry_resp = llm_with_tools.invoke(
                     messages
@@ -159,6 +317,7 @@ def build_agent_graph(
                 if isinstance(retry_resp, AIMessage):
                     resp = retry_resp
                     tool_calls = list(getattr(resp, "tool_calls", None) or [])
+
             if tool_calls:
                 names = ", ".join(tc.get("name", "unknown") for tc in tool_calls)
                 step_msg = f"Selected tool(s): {names}."
@@ -259,7 +418,7 @@ def build_agent_graph(
                 tool_messages.append(ToolMessage(content=raw_out, tool_call_id=call_id, name=tool_name))
             except Exception as exc:
                 duration_ms = int((time.perf_counter() - t0) * 1000)
-                err_msg = f"Tool '{tool_name}' failed: {exc}" if isinstance(exc, ValueError) else f"Tool '{tool_name}' failed ({type(exc).__name__})."
+                err_msg = _format_tool_error(tool_name, exc)
                 raw_out = json.dumps({"ok": False, "error": err_msg})
                 tool_call_logs.append(
                     {
@@ -276,7 +435,7 @@ def build_agent_graph(
                     {
                         "step": len(steps) + 1,
                         "node": "tools",
-                        "message": f"Tool '{tool_name}' errored safely.",
+                        "message": f"Returned validation feedback for '{tool_name}'.",
                         "timestamp": utc_now_iso(),
                     }
                 )
@@ -287,6 +446,76 @@ def build_agent_graph(
             "tool_calls": tool_call_logs,
             "steps": steps,
             "pending_draft": pending_draft,
+        }
+
+    def router_nudge_node(state: AgentState) -> dict[str, Any]:
+        """Bounded corrective turn when a required tool was skipped or mongo_query returned 0 docs."""
+        required = list(state.get("required_tools") or [])
+        done = _succeeded_tool_names(state)
+        missing = [t for t in required if t not in done]
+        router_retries = int(state.get("router_retries") or 0)
+        empty_retries = int(state.get("empty_result_retries") or 0)
+
+        # Case 1: Empty mongo_query result -> allow one retry with schema/enum guidance.
+        if _last_mongo_was_empty(state) and empty_retries < MAX_EMPTY_RESULT_RETRIES:
+            known_emails = _collect_known_emails(state)
+            if "email_draft" in missing and known_emails:
+                msg = (
+                    f"The database query returned 0 results, but recipient email(s) are already available: "
+                    f"{', '.join(known_emails)}. Call email_draft now with those email(s), a clear subject, and body."
+                )
+                step_note = "Router nudged agent to call email_draft using inline recipient email(s)."
+                return {
+                    "router_retries": router_retries + 1,
+                    "empty_result_retries": empty_retries + 1,
+                    "messages": [HumanMessage(content=msg)],
+                    "steps": _append_step(state, "router_nudge", step_note),
+                }
+            msg = (
+                "The previous mongo_query returned 0 results. Retry ONCE with corrected/broader filters. "
+                f"{get_schema_feedback()} "
+                "Tips: use 'email' for email addresses, '$regex' with '$options': 'i' for partial names/titles, "
+                "'$in' for skills lists, status 'open'/'closed', employment_type 'Full-time'/'Internship'."
+            )
+            return {
+                "empty_result_retries": empty_retries + 1,
+                "messages": [HumanMessage(content=msg)],
+                "steps": _append_step(state, "router_nudge", "Nudged agent to retry empty mongo_query once with schema hints."),
+            }
+
+        # Case 2: Required tool was not called yet.
+        known_emails = _collect_known_emails(state)
+        if "email_draft" in missing:
+            if known_emails:
+                msg = (
+                    f"You have not called email_draft yet. Call email_draft NOW using recipients={known_emails}, "
+                    "a concise subject, and a polite plain-text body (including next steps and an opt-out line). "
+                    "Remember: email_draft only creates a draft for human approval; it never sends emails."
+                )
+            else:
+                msg = (
+                    "You have not called email_draft yet. First call mongo_query on 'candidates' "
+                    "with a case-insensitive $regex on 'name' (or skills/cgpa filter) to get the real email address(es), "
+                    "then call email_draft."
+                )
+            target = "email_draft"
+        elif "document_search" in missing:
+            msg = (
+                "You have not called document_search yet. Call document_search with a short query "
+                "for the relevant policy or FAQ before answering."
+            )
+            target = "document_search"
+        else:
+            msg = (
+                f"You have not called mongo_query yet. Call mongo_query using the valid schema: "
+                f"{get_schema_feedback()}"
+            )
+            target = "mongo_query"
+
+        return {
+            "router_retries": router_retries + 1,
+            "messages": [HumanMessage(content=msg)],
+            "steps": _append_step(state, "router_nudge", f"Router nudged agent to call missing tool '{target}'."),
         }
 
     def approval_gate_node(state: AgentState) -> dict[str, Any]:
@@ -370,7 +599,6 @@ def build_agent_graph(
                 "steps": _append_step(state, "respond", "Finalized rejected task (draft discarded)."),
             }
 
-        # Find latest AI text response
         final_text = ""
         for msg in reversed(state.get("messages") or []):
             if isinstance(msg, AIMessage) and msg.content:
@@ -399,6 +627,29 @@ def build_agent_graph(
         last = messages[-1] if messages else None
         if isinstance(last, AIMessage) and getattr(last, "tool_calls", None):
             return "tools"
+
+        # If we already handled an approval decision, finish cleanly.
+        if state.get("approval_decision"):
+            return "respond"
+
+        step_count = int(state.get("step_count") or 0)
+        max_steps = int(state.get("max_steps") or settings.agent_max_steps)
+        if step_count >= max_steps:
+            return "respond"
+
+        # Empty-result retry (once) before giving up.
+        empty_retries = int(state.get("empty_result_retries") or 0)
+        if _last_mongo_was_empty(state) and empty_retries < MAX_EMPTY_RESULT_RETRIES:
+            return "router_nudge"
+
+        # Enforce required tools from the deterministic intent router (bounded retries).
+        required = list(state.get("required_tools") or [])
+        done = _succeeded_tool_names(state)
+        missing = [t for t in required if t not in done]
+        router_retries = int(state.get("router_retries") or 0)
+        if missing and router_retries < MAX_ROUTER_RETRIES:
+            return "router_nudge"
+
         return "respond"
 
     def route_after_tools(state: AgentState) -> str:
@@ -413,15 +664,23 @@ def build_agent_graph(
         return "agent"
 
     graph = StateGraph(AgentState)
+    graph.add_node("route_intent", route_intent_node)
     graph.add_node("plan", plan_node)
     graph.add_node("agent", agent_node)
     graph.add_node("tools", tools_node)
+    graph.add_node("router_nudge", router_nudge_node)
     graph.add_node("approval_gate", approval_gate_node)
     graph.add_node("respond", respond_node)
 
-    graph.add_edge(START, "plan")
+    graph.add_edge(START, "route_intent")
+    graph.add_edge("route_intent", "plan")
     graph.add_conditional_edges("plan", route_after_plan, {"agent": "agent", "respond": "respond"})
-    graph.add_conditional_edges("agent", route_after_agent, {"tools": "tools", "respond": "respond"})
+    graph.add_conditional_edges(
+        "agent",
+        route_after_agent,
+        {"tools": "tools", "router_nudge": "router_nudge", "respond": "respond"},
+    )
+    graph.add_edge("router_nudge", "agent")
     graph.add_conditional_edges("tools", route_after_tools, {"approval_gate": "approval_gate", "agent": "agent"})
     graph.add_conditional_edges("approval_gate", route_after_approval, {"agent": "agent", "respond": "respond"})
     graph.add_edge("respond", END)

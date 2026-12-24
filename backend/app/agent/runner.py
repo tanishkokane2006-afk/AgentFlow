@@ -126,6 +126,11 @@ class TaskRunner:
             "task_id": task_id,
             "session_id": sess_id,
             "user_prompt": prompt,
+            "intent": "general",
+            "required_tools": [],
+            "inline_emails": [],
+            "router_retries": 0,
+            "empty_result_retries": 0,
             "plan": [],
             "messages": [
                 SystemMessage(content=system_content),
