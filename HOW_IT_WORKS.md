@@ -10,7 +10,7 @@ AgentFlow turns a plain-English request into a controlled multi-step workflow:
 
 1. FastAPI validates the request with Pydantic (`backend/app/schemas.py`, `backend/app/main.py`).
 2. `TaskRunner` (`backend/app/agent/runner.py`) creates a task document in MongoDB, loads recent memory for that `session_id`, and invokes the compiled LangGraph graph.
-3. The LangGraph graph (`backend/app/agent/graph.py`) moves through stateful nodes: `plan` → `agent` → `tools` → `approval_gate` (only for email drafts) → `respond`.
+3. The LangGraph graph (`backend/app/agent/graph.py`) moves through stateful nodes: `route_intent` → `plan` → `agent` → `tools` → `approval_gate` (only for email drafts) → `respond`, with a bounded `router_nudge` loop back to `agent` when a required tool is skipped or a `mongo_query` returns 0 results.
 4. Every step, tool call, argument, result preview, timing, and approval decision is recorded in MongoDB.
 5. The React dashboard (`frontend/src/App.jsx`) displays the task trace, tool-call logs, final response, and approval buttons.
 
@@ -20,6 +20,8 @@ AgentFlow turns a plain-English request into a controlled multi-step workflow:
 
 - **State schema:** `AgentState` in `backend/app/agent/state.py`. It is a `TypedDict` holding:
   - `task_id`, `session_id`, `user_prompt`
+  - `intent`, `required_tools`, `inline_emails`: set by `route_intent_node` using `classify_intent` (`backend/app/agent/router.py`)
+  - `router_retries`, `empty_result_retries`: counters bounding automatic retry nudges
   - `plan`: list of short step strings produced by `plan_node`
   - `messages`: conversation message list using LangGraph's `add_messages` reducer so every node appends rather than overwrites
   - `step_count` and `max_steps`: loop protection
@@ -28,12 +30,20 @@ AgentFlow turns a plain-English request into a controlled multi-step workflow:
   - `pending_draft`, `approval_decision`, `approval_note`
   - `final_response`, `error`, `status`
 - **Graph builder:** `build_agent_graph` in `backend/app/agent/graph.py`.
-  - `START` → `plan`
+  - `START` → `route_intent` → `plan`
   - `plan` → `agent` (or `respond` if planning failed)
-  - `agent` → `tools` if the LLM returned `tool_calls`, otherwise `respond`
+  - `agent` → `tools` if the LLM returned `tool_calls`, `router_nudge` if a required tool was skipped or `mongo_query` returned 0 results (bounded by `MAX_ROUTER_RETRIES = 2`, `MAX_EMPTY_RESULT_RETRIES = 1`, and `max_steps`), otherwise `respond`
+  - `router_nudge` → `agent`
   - `tools` → `approval_gate` if `email_draft` created a `pending_approval` draft, otherwise back to `agent`
   - `approval_gate` → `agent` on approve (to produce a clean final summary), or `respond` on reject (draft discarded)
   - `respond` → `END`
+
+### 2b. Intent Router, Validation Feedback & Retry Loop
+
+- **Deterministic intent router (`classify_intent` in `backend/app/agent/router.py`):** Runs in `route_intent_node` with zero extra LLM calls. Simple regex rules detect `email`, `lookup_and_email`, `lookup`, `document`, `refusal_write` (delete/modify requests), and `general`. Policy questions about emails (e.g., *"What is our policy on automated outreach emails?"*) are explicitly routed to `document_search` instead of `email_draft`.
+- **Schema validation with actionable feedback (`validate_mongo_query` in `backend/app/tools/mongo_query.py`, `_format_tool_error` in `backend/app/agent/graph.py`):** When the LLM supplies a wrong field (e.g., `title` on `candidates`), bad enum casing (e.g., `"full_time"` instead of `"Full-time"`), an email address inside `name`, a raw operator string as a value (e.g., `{"skills": "$eq"}`), top-level `$and`, or a missing required argument, AgentFlow returns a short error naming the exact allowed fields/values (stripping Pydantic docs URLs) so the model can self-correct on its next turn.
+- **Empty-result retry (`execute_mongo_query` + `router_nudge_node`):** If `mongo_query` returns `0` matches, the response includes a `hint` with valid fields and enum values. If the model tries to give up immediately, `route_after_agent` routes through `router_nudge_node` once (`MAX_EMPTY_RESULT_RETRIES = 1`) to let it retry with corrected filters.
+- **Required-tool enforcement (`router_nudge_node`):** If the LLM stops without calling a tool required by the intent router (such as `email_draft` on a draft/write/send/email request), `router_nudge_node` appends a short corrective `HumanMessage` (including any inline or previously queried email addresses) up to `MAX_ROUTER_RETRIES = 2` times before finishing.
 
 ---
 

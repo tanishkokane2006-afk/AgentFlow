@@ -148,6 +148,40 @@ All variable names are listed in `.env.example` (no values or secrets):
 | `POST` | `/tasks/{id}/approve` | Resumes an interrupted task and approves the pending email draft (finalized only, never sent). Optional `{ "note": "..." }`. |
 | `POST` | `/tasks/{id}/reject` | Resumes an interrupted task, rejects and discards the draft. Optional `{ "note": "..." }`. |
 
+## Reliability & Evaluation (`qwen2.5:3b`)
+
+Small local models occasionally misfire on ambiguous natural prompts (for example, putting an email address into `name`, passing `"full_time"` instead of `"Full-time"`, using top-level `$and`, or stopping after a lookup without calling `email_draft`). AgentFlow addresses this with five reliability layers:
+
+1. **Strict Tool Schemas & Descriptions:** `MongoQueryInput` uses `Literal` enums for `collection` and `sort_order`, nullable `limit` (so `limit: null` defaults safely to `10`), and every tool docstring clearly states **when to use** and **when not to use** it.
+2. **Actionable Validation Feedback:** `validate_mongo_query` enforces exact enum values (`status`: `'open'`/`'closed'`, `employment_type`: `'Full-time'`/`'Internship'`, `branch`: `CSE`/`IT`/`AI&DS`/`ECE`/`ME`), catches semantic mistakes (email address in `name`, raw operator strings as values, cross-collection fields, top-level `$and`), and strips Pydantic error URLs in `_format_tool_error` so the model can self-correct within `max_steps`.
+3. **Empty-Result Hints & Single Retry:** When `mongo_query` returns `0` matches, it includes a `hint` listing valid fields and enum values, and `router_nudge_node` lets the model retry once before giving up.
+4. **System Prompt with Few-Shot Examples:** `AGENT_SYSTEM_PROMPT` states plain tool-routing rules (including calling `email_draft` directly when an email address is given) plus 5 short few-shot examples.
+5. **Deterministic Intent Router (`backend/app/agent/router.py`):** A zero-LLM-call regex classifier runs before planning/agent turns. It flags `refusal_write` (read-only enforcement), `document`, `lookup`, `email`, and `lookup_and_email` intents, and `router_nudge_node` performs bounded corrective retries (max `2`) if a required tool is skipped.
+
+### Live Eval Results (15 Natural-Language Prompts)
+
+Eval suite: `backend/evals/prompts.json` + `backend/evals/run_eval.py` (full table in [results.md](backend/evals/results.md)). Prompts never name internal tools and include 5 lookups, 3 document questions, 4 differently phrased email drafts, 1 combined shortlist-and-draft task, and 2 invalid/out-of-scope requests.
+
+| Run | Model | Passed | Rate | Avg Time / Task | Notes |
+| --- | --- | --- | --- | --- | --- |
+| Baseline (before fixes) | `qwen2.5:3b` | `13/15` | **`86.7%`** | `13.1s` | Failed `email_write_meera` (missing `collection`) and `email_reach_out_rohan` (`employment_type: "full_time"` returned 0 docs and stopped). `invalid_delete_request` errored twice before answering (`25.1s`). |
+| After fixes | `qwen2.5:3b` | `15/15` | **`100.0%`** | `13.0s` | Both failed email tasks went straight to `email_draft` (`7.8s`, `8.1s`). Self-healing validation retries recovered `email_draft_aarav` (cross-collection field error) and `combined_shortlist_draft` (empty `recipients: []`). `invalid_delete_request` refused cleanly in `6.3s` with 0 tool calls. |
+
+Run the eval against a live server:
+
+```powershell
+backend\.venv\Scripts\python.exe backend\evals\run_eval.py --label manual-check --timeout 60
+```
+
+### Model Selection
+
+Measured hardware on this machine: **7.65 GB RAM** (`0.79 GB` free under normal dev load) and **NVIDIA GeForce RTX 2050 (4 GB VRAM)**. `qwen2.5:7b` (~4.7 GB) and `llama3.1:8b` (~4.9 GB) exceed VRAM and available RAM, so **`qwen2.5:3b`** (`1.9 GB`) is kept as the default. The model remains configurable via `OLLAMA_MODEL` in `.env`.
+
+### Remaining Small-Model Limits
+
+- On multi-step combined tasks, `qwen2.5:3b` occasionally emits an extra redundant `mongo_query` call alongside `email_draft`, or includes placeholder text (such as `[insert dates here]` or `[Your Name]`) in draft bodies—which is why human review at `approval_gate` remains mandatory.
+- A single 15-prompt eval run cannot guarantee 100% on arbitrary phrasing; re-run `backend/evals/run_eval.py` when changing prompts, schemas, or `OLLAMA_MODEL`.
+
 ## Limits and Known Issues
 
 - **In-memory checkpoints:** LangGraph's `InMemorySaver` stores paused interrupt checkpoints in RAM. Task logs, plans, tool calls, and draft records persist in MongoDB, but if you restart FastAPI while a task is `awaiting_approval`, resuming that old task returns HTTP `409`.
