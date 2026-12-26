@@ -30,6 +30,11 @@ def validate_email_draft(
         if not isinstance(addr, str):
             raise ValueError("Every recipient must be an email string.")
         norm = addr.strip().lower()
+        if "<" in norm or ">" in norm or "email_from_" in norm:
+            raise ValueError(
+                f"Placeholder recipient '{addr}' is not allowed. "
+                "Provide a real email address returned by db_query or the user."
+            )
         if not _EMAIL_RE.match(norm):
             raise ValueError(f"Invalid email address: '{addr}'.")
         if norm not in seen:

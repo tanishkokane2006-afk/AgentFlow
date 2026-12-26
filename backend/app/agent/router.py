@@ -35,7 +35,11 @@ _DOC_POLICY_RE = re.compile(
 
 # Action verbs indicating the user wants an email draft created.
 _EMAIL_INTENT_RE = re.compile(
-    r"\b(?:draft|write|compose|send|email|reach\s+out|shoot\s+an?\s+(?:email|note|message)|"
+    r"\b(?:draft|write|compose|send|email|reach\s+out|"
+    r"put\s+together\s+(?:an?\s+)?(?:\w+\s+)?(?:email|note|message|draft)|"
+    r"prepare\s+(?:an?\s+)?(?:\w+\s+)?(?:email|note|message|draft)|"
+    r"outreach\s+(?:email|note|message)|"
+    r"shoot\s+an?\s+(?:email|note|message)|"
     r"drop\s+an?\s+(?:email|note|message)|follow[- ]?up\s+email)\b",
     re.IGNORECASE,
 )

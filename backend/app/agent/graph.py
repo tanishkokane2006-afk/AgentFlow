@@ -75,7 +75,7 @@ User: "Write a message to aarav.demo@example.com about the backend role"
 Example 5 (email task by name only):
 User: "Draft an email to Aarav Demo about the interview"
 -> First call db_query(collection="candidates", filters={"name": {"$regex": "Aarav", "$options": "i"}})
--> Then call email_draft(recipients=["<email from result>"], subject="...", body="...")"""
+-> Copy the exact email address returned by db_query (never write placeholders) into email_draft(recipients=[...], subject="...", body="...")"""
 
 
 def _append_step(state: AgentState, node: str, message: str) -> list[dict[str, Any]]:
@@ -173,15 +173,87 @@ def _collect_known_emails(state: AgentState) -> list[str]:
     return emails
 
 
-def _last_db_query_was_empty(state: AgentState) -> bool:
+def _last_db_query_payload(state: AgentState) -> dict[str, Any] | None:
+    """Return the parsed JSON payload of the latest db_query ToolMessage, if any."""
     for msg in reversed(state.get("messages") or []):
         if isinstance(msg, ToolMessage) and getattr(msg, "name", "") == "db_query":
             try:
                 data = json.loads(msg.content if isinstance(msg.content, str) else "{}")
-                return bool(data.get("ok") is True and data.get("count") == 0)
+                return data if isinstance(data, dict) else None
             except Exception:
-                return False
-    return False
+                return None
+    return None
+
+
+def _last_db_query_was_empty(state: AgentState) -> bool:
+    data = _last_db_query_payload(state)
+    return bool(data and data.get("ok") is True and data.get("count") == 0)
+
+
+def _format_cell(val: Any) -> str:
+    if val is None:
+        return "—"
+    if isinstance(val, list):
+        return ", ".join(str(x) for x in val) if val else "—"
+    return str(val).replace("|", "/").replace("\n", " ").strip() or "—"
+
+
+def _build_db_table_response(payload: dict[str, Any]) -> str:
+    """Build a truthful Markdown table directly from actual db_query rows."""
+    collection = str(payload.get("collection") or "records")
+    rows = payload.get("results") or []
+    if not rows:
+        return f"No matching records were found in `{collection}`."
+
+    if collection == "job_postings":
+        cols = [
+            ("code", "Code"),
+            ("title", "Title"),
+            ("department", "Department"),
+            ("location", "Location"),
+            ("employment_type", "Type"),
+            ("status", "Status"),
+            ("min_cgpa", "Min CGPA"),
+            ("skills_required", "Skills"),
+        ]
+        noun = "job posting" if len(rows) == 1 else "job postings"
+    else:
+        cols = [
+            ("name", "Name"),
+            ("branch", "Branch"),
+            ("cgpa", "CGPA"),
+            ("experience_months", "Exp (mo)"),
+            ("skills", "Skills"),
+            ("email", "Email"),
+        ]
+        noun = "candidate" if len(rows) == 1 else "candidates"
+
+    header = "| " + " | ".join(label for _, label in cols) + " |"
+    sep = "| " + " | ".join("---" for _ in cols) + " |"
+    body_lines = [
+        "| " + " | ".join(_format_cell(row.get(key)) for key, _ in cols) + " |"
+        for row in rows
+        if isinstance(row, dict)
+    ]
+    return "\n".join(
+        [
+            f"Found {len(rows)} matching {noun}:",
+            "",
+            header,
+            sep,
+            *body_lines,
+        ]
+    )
+
+
+def _invalid_email_draft_count(state: AgentState) -> int:
+    count = 0
+    for tc in state.get("tool_calls") or []:
+        if tc.get("tool_name") == "email_draft" and tc.get("status") == "error":
+            preview = str(tc.get("result_preview") or "").lower()
+            if "invalid email" in preview or "placeholder" in preview:
+                count += 1
+    return count
 
 
 def build_agent_graph(
@@ -403,6 +475,14 @@ def build_agent_graph(
                     draft_obj["task_id"] = state.get("task_id", "")
                     pending_draft = draft_obj
                     log_status = "pending_approval"
+                elif tool_name == "email_draft" and not ok:
+                    # Help the model copy a real address instead of repeating a placeholder.
+                    known = _collect_known_emails(state)
+                    if known and "error" in parsed_out:
+                        parsed_out["error"] = (
+                            f"{parsed_out['error']} Real email address(es) from this task: {', '.join(known)}."
+                        )
+                        raw_out = json.dumps(parsed_out)
 
                 tool_call_logs.append(
                     {
@@ -607,6 +687,35 @@ def build_agent_graph(
                 "steps": _append_step(state, "respond", "Finalized rejected task (draft discarded)."),
             }
 
+        # Never fabricate rows or report success when a db_query was the main action.
+        last_db = _last_db_query_payload(state)
+        intent = state.get("intent") or "general"
+        if not state.get("pending_draft") and not state.get("approval_decision"):
+            if _invalid_email_draft_count(state) >= 2:
+                return {
+                    "final_response": (
+                        "Could not create the email draft because no valid recipient email address was provided. "
+                        "Please supply a valid email address and try again."
+                    ),
+                    "error": "No valid recipient email address available for email_draft.",
+                    "status": "failed",
+                    "steps": _append_step(state, "respond", "Stopped after repeated invalid/placeholder email recipients."),
+                }
+            if last_db is not None and intent in ("lookup", "general"):
+                if last_db.get("ok") is False:
+                    err_text = str(last_db.get("error") or "database query failed")
+                    return {
+                        "final_response": f"I couldn't retrieve records from the database: {err_text}",
+                        "status": "completed",
+                        "steps": _append_step(state, "respond", "Reported actual db_query failure instead of model text."),
+                    }
+                if last_db.get("ok") is True:
+                    return {
+                        "final_response": _build_db_table_response(last_db),
+                        "status": "completed",
+                        "steps": _append_step(state, "respond", "Built response table directly from database rows."),
+                    }
+
         final_text = ""
         for msg in reversed(state.get("messages") or []):
             if isinstance(msg, AIMessage) and msg.content:
@@ -664,6 +773,8 @@ def build_agent_graph(
         draft = state.get("pending_draft")
         if draft and draft.get("status") == "pending_approval":
             return "approval_gate"
+        if _invalid_email_draft_count(state) >= 2:
+            return "respond"
         return "agent"
 
     def route_after_approval(state: AgentState) -> str:
@@ -689,7 +800,11 @@ def build_agent_graph(
         {"tools": "tools", "router_nudge": "router_nudge", "respond": "respond"},
     )
     graph.add_edge("router_nudge", "agent")
-    graph.add_conditional_edges("tools", route_after_tools, {"approval_gate": "approval_gate", "agent": "agent"})
+    graph.add_conditional_edges(
+        "tools",
+        route_after_tools,
+        {"approval_gate": "approval_gate", "agent": "agent", "respond": "respond"},
+    )
     graph.add_conditional_edges("approval_gate", route_after_approval, {"agent": "agent", "respond": "respond"})
     graph.add_edge("respond", END)
 
