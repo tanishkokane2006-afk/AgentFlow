@@ -19,9 +19,9 @@ from app.config import settings
 from app.db import utc_now_iso
 from app.tools.document_search import document_search_tool
 from app.tools.email_draft import email_draft_tool
-from app.tools.mongo_query import get_schema_feedback, mongo_query_tool
+from app.tools.db_query import db_query_tool, get_schema_feedback
 
-ALL_TOOLS = [mongo_query_tool, document_search_tool, email_draft_tool]
+ALL_TOOLS = [db_query_tool, document_search_tool, email_draft_tool]
 TOOLS_BY_NAME = {t.name: t for t in ALL_TOOLS}
 
 MAX_ROUTER_RETRIES = 2
@@ -33,7 +33,7 @@ Given a user request, write 2 to 4 short numbered steps to accomplish it.
 Return plain numbered text lines only (1. ... 2. ...). Do not return JSON."""
 
 AGENT_SYSTEM_PROMPT = """You are AgentFlow, a read-only business workflow assistant with three tools:
-1. mongo_query: read-only find on 'candidates' or 'job_postings'.
+1. db_query: read-only query on Supabase Postgres tables 'candidates' or 'job_postings'.
    - candidates fields: name, email, skills (list -> use $in), cgpa (number), branch (CSE, IT, AI&DS, ECE, ME), year (int), experience_months (int).
    - job_postings fields: code, title, department, location, employment_type ('Full-time' or 'Internship'), status ('open' or 'closed'), skills_required (list -> use $in), min_cgpa (number).
    - Allowed operators: $gt, $gte, $lt, $lte, $eq, $ne, $in, $nin, $regex, $options. Put multiple conditions as separate keys in filters (do NOT use top-level $and).
@@ -41,20 +41,28 @@ AGENT_SYSTEM_PROMPT = """You are AgentFlow, a read-only business workflow assist
 3. email_draft: create an email DRAFT only (never sends emails). Human approval happens automatically after you call email_draft.
 
 Tool-use rules:
-- If the user asks to write, draft, compose, send, reach out by email, or email someone, call email_draft. Use mongo_query only to look up data.
-- If the user already gives an email address and asks to write/draft/send them an email, call email_draft directly (do NOT query mongo_query first).
-- If the user gives only a person's name or search criteria and asks to email them, first call mongo_query to get their email address(es), then call email_draft with those exact emails.
+- If the user asks to write, draft, compose, send, reach out by email, or email someone, call email_draft. Use db_query only to look up data.
+- If the user already gives an email address and asks to write/draft/send them an email, call email_draft directly (do NOT query db_query first).
+- If the user gives only a person's name or search criteria and asks to email them, first call db_query to get their email address(es), then call email_draft with those exact emails.
 - For policy, interview guideline, remote work, PPO, or privacy questions, always call document_search.
 - If a request is impossible or unsafe (such as deleting/modifying records or fetching live weather/web data), politely explain you cannot do it. Never invent records or claim an email was sent.
+
+Response formatting (ChatGPT-style, clean and scannable):
+- Start with a concise 1-sentence intro answering directly (e.g., "Here are the 6 currently open roles:").
+- When listing 2 or more job postings or candidates, ALWAYS present them as a clean Markdown table instead of comma-separated bold walls:
+  - For job postings: `| Code | Title | Department | Location | Type | Min CGPA | Skills |`
+  - For candidates: `| Name | Branch | CGPA | Experience | Skills | Email |`
+- For policy or FAQ answers, write a crisp 1-2 sentence direct answer followed by short bullet points with bold lead-ins.
+- Keep it tight, friendly, and readable. End with one short, helpful follow-up suggestion when appropriate.
 
 Short examples:
 Example 1 (candidate lookup):
 User: "Find Python candidates with CGPA above 8.0"
--> Call mongo_query(collection="candidates", filters={"skills": {"$in": ["Python"]}, "cgpa": {"$gt": 8.0}})
+-> Call db_query(collection="candidates", filters={"skills": {"$in": ["Python"]}, "cgpa": {"$gt": 8.0}})
 
 Example 2 (open job postings):
 User: "List open full-time jobs"
--> Call mongo_query(collection="job_postings", filters={"status": "open", "employment_type": "Full-time"})
+-> Call db_query(collection="job_postings", filters={"status": "open", "employment_type": "Full-time"})
 
 Example 3 (policy / FAQ question):
 User: "How many interview rounds do we have?"
@@ -66,7 +74,7 @@ User: "Write a message to aarav.demo@example.com about the backend role"
 
 Example 5 (email task by name only):
 User: "Draft an email to Aarav Demo about the interview"
--> First call mongo_query(collection="candidates", filters={"name": {"$regex": "Aarav", "$options": "i"}})
+-> First call db_query(collection="candidates", filters={"name": {"$regex": "Aarav", "$options": "i"}})
 -> Then call email_draft(recipients=["<email from result>"], subject="...", body="...")"""
 
 
@@ -125,8 +133,8 @@ def _format_tool_error(tool_name: str, exc: Exception) -> str:
             msg = str(err.get("msg") or "invalid value")
             issues.append(f"{loc}: {msg}")
         summary = "; ".join(issues)
-        if tool_name == "mongo_query":
-            return f"Invalid arguments for mongo_query ({summary}). {get_schema_feedback()}"
+        if tool_name == "db_query":
+            return f"Invalid arguments for db_query ({summary}). {get_schema_feedback()}"
         if tool_name == "email_draft":
             return (
                 f"Invalid arguments for email_draft ({summary}). "
@@ -156,7 +164,7 @@ def _succeeded_tool_names(state: AgentState) -> set[str]:
 def _collect_known_emails(state: AgentState) -> list[str]:
     emails: list[str] = list(state.get("inline_emails") or [])
     for msg in state.get("messages") or []:
-        if isinstance(msg, ToolMessage) and getattr(msg, "name", "") == "mongo_query":
+        if isinstance(msg, ToolMessage) and getattr(msg, "name", "") == "db_query":
             content = msg.content if isinstance(msg.content, str) else str(msg.content)
             for match in _EMAIL_IN_TEXT_RE.findall(content):
                 low = match.lower()
@@ -165,9 +173,9 @@ def _collect_known_emails(state: AgentState) -> list[str]:
     return emails
 
 
-def _last_mongo_was_empty(state: AgentState) -> bool:
+def _last_db_query_was_empty(state: AgentState) -> bool:
     for msg in reversed(state.get("messages") or []):
-        if isinstance(msg, ToolMessage) and getattr(msg, "name", "") == "mongo_query":
+        if isinstance(msg, ToolMessage) and getattr(msg, "name", "") == "db_query":
             try:
                 data = json.loads(msg.content if isinstance(msg.content, str) else "{}")
                 return bool(data.get("ok") is True and data.get("count") == 0)
@@ -211,7 +219,7 @@ def build_agent_graph(
                 SystemMessage(
                     content=(
                         "Router note: This is an email drafting request with recipient email(s) already provided "
-                        f"({', '.join(result.inline_emails)}). Call email_draft directly now—do NOT call mongo_query first."
+                        f"({', '.join(result.inline_emails)}). Call email_draft directly now—do NOT call db_query first."
                     )
                 )
             )
@@ -220,7 +228,7 @@ def build_agent_graph(
                 SystemMessage(
                     content=(
                         "Router note: This is an email drafting request. If you need the recipient's email address, "
-                        "look them up in 'candidates' with mongo_query first, then MUST call email_draft."
+                        "look them up in 'candidates' with db_query first, then MUST call email_draft."
                     )
                 )
             )
@@ -228,7 +236,7 @@ def build_agent_graph(
             extra_messages.append(
                 SystemMessage(
                     content=(
-                        "Router note: First call mongo_query to find the matching candidates and their email addresses, "
+                        "Router note: First call db_query to find the matching candidates and their email addresses, "
                         "then call email_draft using every returned email address."
                     )
                 )
@@ -449,15 +457,15 @@ def build_agent_graph(
         }
 
     def router_nudge_node(state: AgentState) -> dict[str, Any]:
-        """Bounded corrective turn when a required tool was skipped or mongo_query returned 0 docs."""
+        """Bounded corrective turn when a required tool was skipped or db_query returned 0 rows."""
         required = list(state.get("required_tools") or [])
         done = _succeeded_tool_names(state)
         missing = [t for t in required if t not in done]
         router_retries = int(state.get("router_retries") or 0)
         empty_retries = int(state.get("empty_result_retries") or 0)
 
-        # Case 1: Empty mongo_query result -> allow one retry with schema/enum guidance.
-        if _last_mongo_was_empty(state) and empty_retries < MAX_EMPTY_RESULT_RETRIES:
+        # Case 1: Empty db_query result -> allow one retry with schema/enum guidance.
+        if _last_db_query_was_empty(state) and empty_retries < MAX_EMPTY_RESULT_RETRIES:
             known_emails = _collect_known_emails(state)
             if "email_draft" in missing and known_emails:
                 msg = (
@@ -472,7 +480,7 @@ def build_agent_graph(
                     "steps": _append_step(state, "router_nudge", step_note),
                 }
             msg = (
-                "The previous mongo_query returned 0 results. Retry ONCE with corrected/broader filters. "
+                "The previous db_query returned 0 results. Retry ONCE with corrected/broader filters. "
                 f"{get_schema_feedback()} "
                 "Tips: use 'email' for email addresses, '$regex' with '$options': 'i' for partial names/titles, "
                 "'$in' for skills lists, status 'open'/'closed', employment_type 'Full-time'/'Internship'."
@@ -480,7 +488,7 @@ def build_agent_graph(
             return {
                 "empty_result_retries": empty_retries + 1,
                 "messages": [HumanMessage(content=msg)],
-                "steps": _append_step(state, "router_nudge", "Nudged agent to retry empty mongo_query once with schema hints."),
+                "steps": _append_step(state, "router_nudge", "Nudged agent to retry empty db_query once with schema hints."),
             }
 
         # Case 2: Required tool was not called yet.
@@ -494,7 +502,7 @@ def build_agent_graph(
                 )
             else:
                 msg = (
-                    "You have not called email_draft yet. First call mongo_query on 'candidates' "
+                    "You have not called email_draft yet. First call db_query on 'candidates' "
                     "with a case-insensitive $regex on 'name' (or skills/cgpa filter) to get the real email address(es), "
                     "then call email_draft."
                 )
@@ -507,10 +515,10 @@ def build_agent_graph(
             target = "document_search"
         else:
             msg = (
-                f"You have not called mongo_query yet. Call mongo_query using the valid schema: "
+                f"You have not called db_query yet. Call db_query using the valid schema: "
                 f"{get_schema_feedback()}"
             )
-            target = "mongo_query"
+            target = "db_query"
 
         return {
             "router_retries": router_retries + 1,
@@ -639,7 +647,7 @@ def build_agent_graph(
 
         # Empty-result retry (once) before giving up.
         empty_retries = int(state.get("empty_result_retries") or 0)
-        if _last_mongo_was_empty(state) and empty_retries < MAX_EMPTY_RESULT_RETRIES:
+        if _last_db_query_was_empty(state) and empty_retries < MAX_EMPTY_RESULT_RETRIES:
             return "router_nudge"
 
         # Enforce required tools from the deterministic intent router (bounded retries).

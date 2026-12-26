@@ -7,14 +7,14 @@ from dataclasses import dataclass
 #
 # Why this exists:
 # Small local models (like qwen2.5:3b) occasionally satisfy an email request by
-# calling mongo_query and stopping early, or answer a policy question without
+# calling db_query and stopping early, or answer a policy question without
 # searching the policy documents. By classifying obvious intents with simple
 # regex rules first, the graph can:
 #   1. Record the detected intent in state/steps for transparency.
 #   2. Require email_draft to be called before finishing on draft/write/send/email
-#      requests (allowing mongo_query first when no email address is inline or
+#      requests (allowing db_query first when no email address is inline or
 #      when the prompt also asks to find/shortlist candidates).
-#   3. Allow mongo_query first on lookup/list/find/shortlist requests.
+#   3. Allow db_query first on lookup/list/find/shortlist requests.
 #   4. Nudge document_search on policy/interview/FAQ questions.
 
 _EMAIL_ADDRESS_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
@@ -90,15 +90,15 @@ def classify_intent(prompt: str) -> IntentResult:
     if has_email and has_lookup:
         return IntentResult(
             intent="lookup_and_email",
-            required_tools=("mongo_query", "email_draft"),
+            required_tools=("db_query", "email_draft"),
             allow_lookup_first=True,
             inline_emails=inline_emails,
-            explanation="Prompt combines data lookup and email drafting; allow mongo_query first, then require email_draft.",
+            explanation="Prompt combines data lookup and email drafting; allow db_query first, then require email_draft.",
         )
 
     if has_email:
         # If the prompt already contains recipient email address(es), the model can call
-        # email_draft immediately. If only a name is given, allow mongo_query first.
+        # email_draft immediately. If only a name is given, allow db_query first.
         allow_lookup = len(inline_emails) == 0
         return IntentResult(
             intent="email",
@@ -124,10 +124,10 @@ def classify_intent(prompt: str) -> IntentResult:
     if has_lookup:
         return IntentResult(
             intent="lookup",
-            required_tools=("mongo_query",),
+            required_tools=("db_query",),
             allow_lookup_first=True,
             inline_emails=inline_emails,
-            explanation="Prompt requests looking up candidates or job postings; allow mongo_query first.",
+            explanation="Prompt requests looking up candidates or job postings; allow db_query first.",
         )
 
     return IntentResult(

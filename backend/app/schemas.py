@@ -103,7 +103,7 @@ class TaskSummary(BaseModel):
 
 class HealthResponse(BaseModel):
     status: Literal["ok", "degraded"]
-    mongodb: Literal["ok", "error"]
+    database: Literal["ok", "error"]
     ollama: Literal["ok", "error"]
     ollama_model: str
     embed_model: str

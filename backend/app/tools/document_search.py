@@ -210,7 +210,7 @@ class DocumentSearchInput(BaseModel):
 def document_search_tool(query: str, top_k: int = DEFAULT_TOP_K) -> str:
     """WHEN TO USE: Semantic search over company hiring policies, interview process guidelines,
     candidate outreach policy, remote/internship/PPO FAQ, and candidate privacy FAQ.
-    WHEN NOT TO USE: Do NOT use for looking up specific candidates or job postings (use mongo_query).
+    WHEN NOT TO USE: Do NOT use for looking up specific candidates or job postings (use db_query).
     Do NOT use to draft or send emails (use email_draft).
     """
     payload = execute_document_search(query=query, top_k=top_k)

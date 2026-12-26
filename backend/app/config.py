@@ -27,8 +27,8 @@ def _get_list(name: str, default: list[str]) -> list[str]:
 
 @dataclass(frozen=True)
 class Settings:
-    mongodb_uri: str
-    mongodb_db_name: str
+    supabase_url: str
+    supabase_secret_key: str
     ollama_base_url: str
     ollama_model: str
     ollama_embed_model: str
@@ -60,9 +60,15 @@ def get_settings() -> Settings:
         else:
             ollama_url = "http://127.0.0.1:11434"
 
+    # Prefer Supabase's new secret key (sb_secret_...), with fallback to legacy service_role env var.
+    secret_key = (
+        os.getenv("SUPABASE_SECRET_KEY", "").strip()
+        or os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+    )
+
     return Settings(
-        mongodb_uri=os.getenv("MONGODB_URI", "").strip() or "mongodb://127.0.0.1:27017",
-        mongodb_db_name=os.getenv("MONGODB_DB_NAME", "").strip() or "agentflow",
+        supabase_url=os.getenv("SUPABASE_URL", "").strip().rstrip("/"),
+        supabase_secret_key=secret_key,
         ollama_base_url=ollama_url.rstrip("/"),
         ollama_model=os.getenv("OLLAMA_MODEL", "").strip() or "qwen2.5:3b",
         ollama_embed_model=os.getenv("OLLAMA_EMBED_MODEL", "").strip() or "nomic-embed-text",

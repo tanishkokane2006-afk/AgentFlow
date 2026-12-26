@@ -7,7 +7,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.config import settings
-from app.db import close_client, ensure_indexes, get_db, ping_mongo
+from app.db import close_client, get_db, ping_supabase
 from app.tools.document_search import LocalVectorStore, ollama_embed_text
 
 CANDIDATES = [
@@ -106,26 +106,23 @@ SAMPLE_DOCUMENTS = [
 ]
 
 
-def seed_mongo(reset: bool = False) -> tuple[int, int]:
-    ok, err = ping_mongo()
+def seed_supabase(reset: bool = False) -> tuple[int, int]:
+    ok, err = ping_supabase()
     if not ok:
-        raise RuntimeError(err or "Could not connect to MongoDB.")
+        raise RuntimeError(err or "Could not connect to Supabase.")
 
     db = get_db()
-    ensure_indexes(db)
 
     if reset:
-        db["candidates"].delete_many({})
-        db["job_postings"].delete_many({})
+        db.table("candidates").delete().neq("email", "").execute()
+        db.table("job_postings").delete().neq("code", "").execute()
 
-    for cand in CANDIDATES:
-        db["candidates"].update_one({"email": cand["email"]}, {"$set": cand}, upsert=True)
-    for job in JOB_POSTINGS:
-        db["job_postings"].update_one({"code": job["code"]}, {"$set": job}, upsert=True)
+    db.table("candidates").upsert(CANDIDATES, on_conflict="email").execute()
+    db.table("job_postings").upsert(JOB_POSTINGS, on_conflict="code").execute()
 
-    cand_count = db["candidates"].count_documents({})
-    job_count = db["job_postings"].count_documents({})
-    return cand_count, job_count
+    cand_resp = db.table("candidates").select("id", count="exact").execute()
+    job_resp = db.table("job_postings").select("id", count="exact").execute()
+    return int(cand_resp.count or len(cand_resp.data or [])), int(job_resp.count or len(job_resp.data or []))
 
 
 def seed_vectors(skip_vectors: bool = False) -> int:
@@ -140,14 +137,14 @@ def seed_vectors(skip_vectors: bool = False) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Seed AgentFlow MongoDB collections and local vector store.")
+    parser = argparse.ArgumentParser(description="Seed AgentFlow Supabase Postgres tables and local vector store.")
     parser.add_argument("--reset", action="store_true", help="Clear candidates and job_postings before seeding.")
     parser.add_argument("--skip-vectors", action="store_true", help="Skip generating document embeddings.")
     args = parser.parse_args()
 
     try:
-        cand_count, job_count = seed_mongo(reset=args.reset)
-        print(f"[OK] MongoDB seeded in '{settings.mongodb_db_name}': {cand_count} candidates, {job_count} job postings")
+        cand_count, job_count = seed_supabase(reset=args.reset)
+        print(f"[OK] Supabase seeded: {cand_count} candidates, {job_count} job postings")
 
         vec_count = seed_vectors(skip_vectors=args.skip_vectors)
         if not args.skip_vectors:

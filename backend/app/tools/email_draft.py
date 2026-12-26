@@ -91,7 +91,7 @@ class EmailDraftInput(BaseModel):
         ...,
         min_length=1,
         max_length=MAX_RECIPIENTS,
-        description="List of recipient email addresses (e.g. from mongo_query results).",
+        description="List of recipient email addresses (e.g. from db_query results).",
     )
     subject: str = Field(..., min_length=3, max_length=150, description="Email subject line.")
     body: str = Field(..., min_length=10, max_length=4000, description="Plain-text email body.")
@@ -102,7 +102,7 @@ def email_draft_tool(recipients: list[str], subject: str, body: str) -> str:
     """WHEN TO USE: Whenever the user asks to draft, write, send, email, or reach out by email
     to a candidate or address. Creates an email DRAFT only (never sends emails) and
     automatically pauses for human approval.
-    WHEN NOT TO USE: Do NOT use for read-only lookups (use mongo_query) or policy questions
+    WHEN NOT TO USE: Do NOT use for read-only lookups (use db_query) or policy questions
     (use document_search). Do NOT invent recipient email addresses.
     """
     payload = build_email_draft(recipients=recipients, subject=subject, body=body)

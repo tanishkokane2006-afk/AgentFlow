@@ -3,16 +3,17 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from typing import Any
 
+import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pymongo.errors import PyMongoError
+from postgrest.exceptions import APIError
 
 from app.agent.llm import check_ollama_health
 from app.agent.runner import TaskRunner
 from app.config import settings
-from app.db import close_client, ensure_indexes, ping_mongo
+from app.db import DatabaseError, close_client, ping_supabase
 from app.schemas import (
     ApprovalRequest,
     HealthResponse,
@@ -25,21 +26,14 @@ from app.schemas import (
 def create_app(runner_override: TaskRunner | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        if runner_override is None:
-            ok, _ = ping_mongo()
-            if ok:
-                try:
-                    ensure_indexes()
-                except PyMongoError:
-                    pass
         yield
         if runner_override is None:
             close_client()
 
     app = FastAPI(
         title="AgentFlow API",
-        description="Local agentic AI workflow assistant powered by LangGraph, Ollama, MongoDB, and FastAPI.",
-        version="1.0.0",
+        description="Local agentic AI workflow assistant powered by LangGraph, Ollama, Supabase Postgres, and FastAPI.",
+        version="1.1.0",
         lifespan=lifespan,
     )
 
@@ -67,11 +61,14 @@ def create_app(runner_override: TaskRunner | None = None) -> FastAPI:
             content={"detail": "Invalid request input.", "errors": errors},
         )
 
-    @app.exception_handler(PyMongoError)
-    async def mongo_exception_handler(_request: Request, exc: PyMongoError):
+    @app.exception_handler(DatabaseError)
+    @app.exception_handler(APIError)
+    @app.exception_handler(httpx.HTTPError)
+    async def database_exception_handler(_request: Request, exc: Exception):
+        detail = str(exc) if isinstance(exc, DatabaseError) else f"Database service unavailable ({type(exc).__name__})."
         return JSONResponse(
             status_code=503,
-            content={"detail": f"Database service unavailable ({type(exc).__name__})."},
+            content={"detail": detail},
         )
 
     @app.exception_handler(Exception)
@@ -84,15 +81,15 @@ def create_app(runner_override: TaskRunner | None = None) -> FastAPI:
 
     @app.get("/health", response_model=HealthResponse)
     def health() -> HealthResponse:
-        mongo_ok, mongo_err = ping_mongo()
+        db_ok, db_err = ping_supabase()
         ollama_ok, model_ok, embed_ok, ollama_details = check_ollama_health()
-        overall = "ok" if (mongo_ok and ollama_ok and model_ok and embed_ok) else "degraded"
-        details: dict[str, Any] = {"ollama": ollama_details}
-        if mongo_err:
-            details["mongo_error"] = mongo_err
+        overall = "ok" if (db_ok and ollama_ok and model_ok and embed_ok) else "degraded"
+        details: dict[str, Any] = {"database": "supabase", "ollama": ollama_details}
+        if db_err:
+            details["database_error"] = db_err
         return HealthResponse(
             status=overall,
-            mongodb="ok" if mongo_ok else "error",
+            database="ok" if db_ok else "error",
             ollama="ok" if ollama_ok else "error",
             ollama_model=settings.ollama_model,
             embed_model=settings.ollama_embed_model,
@@ -149,6 +146,11 @@ def create_app(runner_override: TaskRunner | None = None) -> FastAPI:
         outcome, doc = runner.resolve_approval(task_id=task_id, decision="approved", note=note)
         if outcome == "not_found" or doc is None:
             raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found.")
+        if outcome == "checkpoint_missing":
+            raise HTTPException(
+                status_code=409,
+                detail="This pending draft's session expired after a server restart. Please re-run the task to create a fresh draft.",
+            )
         if outcome == "invalid_state":
             raise HTTPException(
                 status_code=409,
@@ -166,6 +168,11 @@ def create_app(runner_override: TaskRunner | None = None) -> FastAPI:
         outcome, doc = runner.resolve_approval(task_id=task_id, decision="rejected", note=note)
         if outcome == "not_found" or doc is None:
             raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found.")
+        if outcome == "checkpoint_missing":
+            raise HTTPException(
+                status_code=409,
+                detail="This pending draft's session expired after a server restart. Please re-run the task to create a fresh draft.",
+            )
         if outcome == "invalid_state":
             raise HTTPException(
                 status_code=409,

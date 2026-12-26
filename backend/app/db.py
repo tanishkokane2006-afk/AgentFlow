@@ -1,70 +1,66 @@
+from __future__ import annotations
+
 from datetime import datetime, timezone
 from typing import Any
 
-from pymongo import ASCENDING, DESCENDING, MongoClient
-from pymongo.database import Database
-from pymongo.errors import PyMongoError
+import httpx
+from postgrest.exceptions import APIError
+from supabase import Client, create_client
 
 from app.config import settings
 
-_client: MongoClient | None = None
+_client: Client | None = None
+
+
+class DatabaseError(RuntimeError):
+    """Raised when Supabase database configuration or requests fail."""
 
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def get_client() -> MongoClient:
+def get_client() -> Client:
+    """Return a singleton backend Supabase client initialized with the secret key."""
     global _client
-    if _client is None:
-        _client = MongoClient(
-            settings.mongodb_uri,
-            serverSelectionTimeoutMS=3000,
-            connectTimeoutMS=3000,
-            socketTimeoutMS=5000,
-        )
+    if _client is not None:
+        return _client
+    if not settings.supabase_url:
+        raise DatabaseError("SUPABASE_URL is not configured in .env.")
+    if not settings.supabase_secret_key:
+        raise DatabaseError("SUPABASE_SECRET_KEY is not configured in .env.")
+    _client = create_client(settings.supabase_url, settings.supabase_secret_key)
     return _client
 
 
-def get_db() -> Database:
-    return get_client()[settings.mongodb_db_name]
+def get_db() -> Client:
+    """Alias returning the configured Supabase client."""
+    return get_client()
 
 
 def close_client() -> None:
     global _client
-    if _client is not None:
-        _client.close()
-        _client = None
+    _client = None
 
 
-def ping_mongo() -> tuple[bool, str | None]:
+def ping_supabase() -> tuple[bool, str | None]:
+    """Verify Supabase configuration and database reachability."""
     try:
-        get_client().admin.command("ping")
+        client = get_client()
+        client.table("candidates").select("id").limit(1).execute()
         return True, None
-    except PyMongoError as exc:
-        return False, f"MongoDB unreachable: {type(exc).__name__}"
-
-
-def ensure_indexes(db: Database | None = None) -> None:
-    database = db if db is not None else get_db()
-    database["candidates"].create_index([("email", ASCENDING)], unique=True)
-    database["candidates"].create_index([("cgpa", DESCENDING)])
-    database["candidates"].create_index([("skills", ASCENDING)])
-    database["job_postings"].create_index([("code", ASCENDING)], unique=True)
-    database["job_postings"].create_index([("status", ASCENDING)])
-    database["tasks"].create_index([("task_id", ASCENDING)], unique=True)
-    database["tasks"].create_index([("session_id", ASCENDING), ("created_at", DESCENDING)])
-    database["tasks"].create_index([("created_at", DESCENDING)])
-    database["email_drafts"].create_index([("draft_id", ASCENDING)], unique=True)
-    database["email_drafts"].create_index([("task_id", ASCENDING)])
+    except DatabaseError as exc:
+        return False, str(exc)
+    except (APIError, httpx.HTTPError, ValueError, RuntimeError) as exc:
+        return False, f"Supabase unreachable: {type(exc).__name__}"
 
 
 def serialize_doc(doc: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key, value in doc.items():
-        if key == "_id":
-            out[key] = str(value)
-        elif isinstance(value, datetime):
+        if key == "id":
+            continue
+        if isinstance(value, datetime):
             out[key] = value.isoformat()
         elif isinstance(value, list):
             out[key] = [serialize_doc(v) if isinstance(v, dict) else v for v in value]
