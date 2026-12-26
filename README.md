@@ -1,16 +1,18 @@
 # AgentFlow
 
-AgentFlow is a local, zero-API-key agentic AI workflow assistant. You type a plain-English business task (for example, *"Shortlist candidates with Python skills and CGPA above 7.5, then draft an email to them"* or *"Generate a report of open job postings"*), and the agent plans steps, selects tools via local LLM tool calling, runs them safely, pauses for human approval before finalizing any email draft, and logs every step in MongoDB.
+AgentFlow is a local-LLM agentic AI workflow assistant backed by **Supabase Postgres**. You type a plain-English business task (for example, *"Shortlist candidates with Python skills and CGPA above 8.5, then draft an email to them"* or *"List all open job postings"*), and the agent plans steps, selects tools via local Ollama tool calling, runs them safely, pauses for human approval before finalizing any email draft, and logs every step in Supabase Postgres.
+
+> **API keys required:** Inference runs locally through Ollama (no LLM API key needed), **but** the backend connects to **Supabase Postgres** using a server-side secret key (`SUPABASE_SECRET_KEY`, backend-only in `.env`).
 
 ## Stack
 
-- **Backend:** Python 3.11+ (tested on Python 3.14.2), FastAPI, Pydantic, PyMongo
+- **Backend:** Python 3.11+ (tested on Python 3.14.2), FastAPI, Pydantic, `supabase` (`2.34.3`)
 - **Agent Orchestration:** LangGraph (`StateGraph`, `interrupt`, `Command(resume=...)`, `InMemorySaver`) + `langchain-ollama`
 - **Local Models (Ollama):**
-  - Chat / Tool Calling: `qwen2.5:3b` (chosen to fit in 4 GB VRAM / 7.6 GB RAM; supports native tool calling)
+  - Chat / Tool Calling: `qwen2.5:3b` (chosen to fit in 4 GB VRAM / 7.65 GB RAM; supports native tool calling)
   - Embeddings: `nomic-embed-text`
-- **Database & Vector Store:** MongoDB (`candidates`, `job_postings`, `tasks`, `email_drafts`) + local JSON cosine-similarity vector store (`backend/data/vector_store.json`)
-- **Frontend:** React 18 + Vite 5 (single-page dashboard)
+- **Database & Vector Store:** Supabase Postgres (`public.candidates`, `public.job_postings`, `public.tasks`, `public.email_drafts` with Row Level Security enabled and `anon`/`authenticated` access revoked) + local JSON cosine-similarity vector store (`backend/data/vector_store.json`)
+- **Frontend:** React 18 + Vite 5 (responsive ChatGPT-style thread dashboard with Markdown tables, light/dark mode, history drawer, and collapsible activity trace)
 
 ## Architecture
 
@@ -20,28 +22,31 @@ flowchart TD
     API --> Runner["TaskRunner (session memory + persistence)"]
     Runner --> Graph["LangGraph StateGraph"]
 
-    Graph --> Plan["plan node"]
+    Graph --> Router["route_intent (deterministic regex)"]
+    Router --> Plan["plan node"]
     Plan --> Agent["agent node (LLM + max_steps)"]
     Agent -->|tool_calls| Tools["tools node"]
+    Agent -->|skipped tool / empty retry| Nudge["router_nudge (bounded)"]
+    Nudge --> Agent
     Agent -->|no tool_calls| Respond["respond node"]
 
-    Tools --> T1["mongo_query (read-only)"]
+    Tools --> T1["db_query (read-only)"]
     Tools --> T2["document_search (local vectors)"]
     Tools --> T3["email_draft (draft only)"]
 
-    T1 --> Mongo[("MongoDB")]
+    T1 --> Supa[("Supabase Postgres")]
     T2 --> VS[("vector_store.json")]
     T3 -->|pending_approval| Gate["approval_gate (LangGraph interrupt)"]
     Gate -->|POST /approve| Agent
     Gate -->|POST /reject| Respond
 
-    Respond --> Mongo
-    Runner --> Mongo
+    Respond --> Supa
+    Runner --> Supa
 ```
 
 ## Exact Tools (Three Total)
 
-1. **`mongo_query`**: Safe, read-only `find` queries over `candidates` and `job_postings` only. Enforces allowlisted collections, allowlisted fields, allowlisted operators (`$gt`, `$gte`, `$lt`, `$lte`, `$eq`, `$ne`, `$in`, `$nin`, `$regex`, `$options`), regex safety checks, and a hard cap of `25` documents per query.
+1. **`db_query`**: Safe, read-only queries over Supabase Postgres tables `candidates` and `job_postings` only, translated to parameterized PostgREST SDK calls. Enforces allowlisted tables, columns, enums (`status`: `'open'`/`'closed'`, `employment_type`: `'Full-time'`/`'Internship'`, `branch`: `CSE`/`IT`/`AI&DS`/`ECE`/`ME`), allowlisted operators (`$gt`, `$gte`, `$lt`, `$lte`, `$eq`, `$ne`, `$in`, `$nin`, `$regex`, `$options`), regex safety checks, actionable error feedback, and a hard cap of `25` rows per query.
 2. **`document_search`**: Semantic search over 5 seeded policy/FAQ documents using Ollama `nomic-embed-text` embeddings and a local JSON vector store (`backend/data/vector_store.json`) ranked by cosine similarity (max `top_k = 5`).
 3. **`email_draft`**: Validates recipients, subject, and body, and creates an email **draft only**. No mail-sending library is used anywhere in the codebase. Every draft pauses at the LangGraph `approval_gate` until a human approves or rejects it.
 
@@ -51,7 +56,7 @@ flowchart TD
 
 - Python 3.11+
 - Node.js 18+
-- MongoDB running locally on `127.0.0.1:27017`
+- A **Supabase** project with the 4 `public` tables created (`candidates`, `job_postings`, `tasks`, `email_drafts`) and RLS enabled
 - Ollama installed locally with models pulled:
 
 ```powershell
@@ -59,11 +64,13 @@ ollama pull qwen2.5:3b
 ollama pull nomic-embed-text
 ```
 
-> Note: On this machine `OLLAMA_HOST` was configured as `127.0.0.1:11436`. Adjust `OLLAMA_BASE_URL` in `.env` to match your Ollama port (default is `http://127.0.0.1:11434`).
+> Note: On this machine `OLLAMA_HOST` is configured as `127.0.0.1:11436`. Adjust `OLLAMA_BASE_URL` in `.env` to match your Ollama port (default is `http://127.0.0.1:11434`).
 
-### 2. Configure Environment
+### 2. Configure Supabase & Environment
 
-Copy `.env.example` to `.env` and fill in values (no API keys needed):
+1. In the **Supabase Dashboard**, open your project → **Settings → API Keys**.
+2. Copy your **Project URL** (`https://<ref>.supabase.co`) and **Secret key** (`sb_secret_...`; legacy `service_role` also works via fallback). Keep the secret key **backend-only**—never expose it to the frontend or commit `.env`.
+3. Copy `.env.example` to `.env` and fill in values:
 
 ```powershell
 Copy-Item .env.example .env
@@ -72,8 +79,8 @@ Copy-Item .env.example .env
 Example `.env`:
 
 ```env
-MONGODB_URI=mongodb://127.0.0.1:27017
-MONGODB_DB_NAME=agentflow
+SUPABASE_URL=https://<your-project-ref>.supabase.co
+SUPABASE_SECRET_KEY=sb_secret_...
 OLLAMA_BASE_URL=http://127.0.0.1:11436
 OLLAMA_MODEL=qwen2.5:3b
 OLLAMA_EMBED_MODEL=nomic-embed-text
@@ -95,6 +102,8 @@ backend\.venv\Scripts\python.exe backend\scripts\test_ollama.py
 backend\.venv\Scripts\python.exe backend\scripts\seed_data.py --reset
 ```
 
+*(Use `--skip-vectors` if `backend/data/vector_store.json` is already generated.)*
+
 ### 4. Start the Backend (Terminal 1)
 
 ```powershell
@@ -107,10 +116,10 @@ Set-Location backend
 ```powershell
 Set-Location frontend
 npm install
-npm run dev
+npm run dev -- --host 127.0.0.1 --port 5173 --strictPort
 ```
 
-Open `http://localhost:5173`.
+Open `http://127.0.0.1:5173`.
 
 ### 6. Run Tests
 
@@ -118,14 +127,16 @@ Open `http://localhost:5173`.
 backend\.venv\Scripts\python.exe -m pytest backend -v
 ```
 
+*(Tests mock both Supabase and the LLM, so they run fast and offline.)*
+
 ## Environment Variables
 
-All variable names are listed in `.env.example` (no values or secrets):
+All variable names are listed in `.env.example` (no real values or secrets):
 
 | Variable | Purpose | Default in code |
 | --- | --- | --- |
-| `MONGODB_URI` | MongoDB connection string | `mongodb://127.0.0.1:27017` |
-| `MONGODB_DB_NAME` | Database name | `agentflow` |
+| `SUPABASE_URL` | Supabase project API URL (`https://<ref>.supabase.co`) | *(required)* |
+| `SUPABASE_SECRET_KEY` | Backend-only Supabase secret key (`sb_secret_...`; falls back to `SUPABASE_SERVICE_ROLE_KEY`) | *(required)* |
 | `OLLAMA_BASE_URL` | Base URL for Ollama API | `OLLAMA_HOST` fallback or `http://127.0.0.1:11434` |
 | `OLLAMA_MODEL` | Tool-calling chat model | `qwen2.5:3b` |
 | `OLLAMA_EMBED_MODEL` | Local embedding model | `nomic-embed-text` |
@@ -141,49 +152,51 @@ All variable names are listed in `.env.example` (no values or secrets):
 
 | Method | Path | Description |
 | --- | --- | --- |
-| `GET` | `/health` | Checks MongoDB connectivity, Ollama reachability, and availability of both configured models. |
+| `GET` | `/health` | Checks Supabase Postgres reachability, Ollama reachability, and availability of both configured models. Returns `database: "ok" \| "error"` and `ollama: "ok" \| "error"`. |
 | `POST` | `/tasks` | Starts a task (`{ "prompt": "...", "session_id": "..." }`). Returns full task state, plan, steps, tool calls, pending draft (if paused), and result or safe error. |
 | `GET` | `/tasks` | Lists recent task summaries (query param `limit`, 1–100). |
 | `GET` | `/tasks/{id}` | Returns full task document including steps, tool-call log, pending draft, and result. |
-| `POST` | `/tasks/{id}/approve` | Resumes an interrupted task and approves the pending email draft (finalized only, never sent). Optional `{ "note": "..." }`. |
+| `POST` | `/tasks/{id}/approve` | Resumes an interrupted task and approves the pending email draft (finalized only, never sent). Optional `{ "note": "..." }`. Returns `409` with a clear message if the in-memory checkpoint expired after a restart. |
 | `POST` | `/tasks/{id}/reject` | Resumes an interrupted task, rejects and discards the draft. Optional `{ "note": "..." }`. |
 
 ## Reliability & Evaluation (`qwen2.5:3b`)
 
-Small local models occasionally misfire on ambiguous natural prompts (for example, putting an email address into `name`, passing `"full_time"` instead of `"Full-time"`, using top-level `$and`, or stopping after a lookup without calling `email_draft`). AgentFlow addresses this with five reliability layers:
+Small local models occasionally misfire on ambiguous natural prompts (for example, putting an email address into `name`, passing `"full_time"` instead of `"Full-time"`, placing `$options` at the top level of `filters`, or stopping after a lookup without calling `email_draft`). AgentFlow addresses this with five reliability layers:
 
-1. **Strict Tool Schemas & Descriptions:** `MongoQueryInput` uses `Literal` enums for `collection` and `sort_order`, nullable `limit` (so `limit: null` defaults safely to `10`), and every tool docstring clearly states **when to use** and **when not to use** it.
-2. **Actionable Validation Feedback:** `validate_mongo_query` enforces exact enum values (`status`: `'open'`/`'closed'`, `employment_type`: `'Full-time'`/`'Internship'`, `branch`: `CSE`/`IT`/`AI&DS`/`ECE`/`ME`), catches semantic mistakes (email address in `name`, raw operator strings as values, cross-collection fields, top-level `$and`), and strips Pydantic error URLs in `_format_tool_error` so the model can self-correct within `max_steps`.
-3. **Empty-Result Hints & Single Retry:** When `mongo_query` returns `0` matches, it includes a `hint` listing valid fields and enum values, and `router_nudge_node` lets the model retry once before giving up.
-4. **System Prompt with Few-Shot Examples:** `AGENT_SYSTEM_PROMPT` states plain tool-routing rules (including calling `email_draft` directly when an email address is given) plus 5 short few-shot examples.
-5. **Deterministic Intent Router (`backend/app/agent/router.py`):** A zero-LLM-call regex classifier runs before planning/agent turns. It flags `refusal_write` (read-only enforcement), `document`, `lookup`, `email`, and `lookup_and_email` intents, and `router_nudge_node` performs bounded corrective retries (max `2`) if a required tool is skipped.
+1. **Strict Tool Schemas & Descriptions:** `DBQueryInput` uses `Literal` enums for `collection` and `sort_order`, nullable `limit` (defaulting safely to `10`), and every tool docstring clearly states **when to use** and **when not to use** it.
+2. **Actionable Validation Feedback:** `validate_db_query` enforces exact enum values (`status`: `'open'`/`'closed'`, `employment_type`: `'Full-time'`/`'Internship'`, `branch`: `CSE`/`IT`/`AI&DS`/`ECE`/`ME`), catches semantic mistakes (email address in `name`, raw operator strings as values, cross-table fields, top-level `$and`/`$regex`/`$options` with nested examples), and strips Pydantic error URLs in `_format_tool_error` so the model can self-correct within `max_steps`.
+3. **Empty-Result Hints & Single Retry:** When `db_query` returns `0` matches, it includes a `hint` listing valid columns and enum values, and `router_nudge_node` lets the model retry once before giving up.
+4. **System Prompt with Few-Shot Examples & Table Formatting:** `AGENT_SYSTEM_PROMPT` states plain tool-routing rules, 5 short few-shot examples, and ChatGPT-style Markdown table formatting rules for multi-row results.
+5. **Deterministic Intent Router (`backend/app/agent/router.py`):** A zero-LLM-call regex classifier runs before planning/agent turns. It flags `refusal_write`, `document`, `lookup`, `email`, and `lookup_and_email` intents, and `router_nudge_node` performs bounded corrective retries (max `2`) if a required tool is skipped.
 
-### Live Eval Results (15 Natural-Language Prompts)
+### Live Eval Results — Supabase (`db_query`, Current Code)
 
-Eval suite: `backend/evals/prompts.json` + `backend/evals/run_eval.py` (full table in [results.md](backend/evals/results.md)). Prompts never name internal tools and include 5 lookups, 3 document questions, 4 differently phrased email drafts, 1 combined shortlist-and-draft task, and 2 invalid/out-of-scope requests.
+Un-tuned single runs against the live Supabase Postgres backend with `qwen2.5:3b`:
 
-| Run | Model | Passed | Rate | Avg Time / Task | Notes |
-| --- | --- | --- | --- | --- | --- |
-| Baseline (before fixes) | `qwen2.5:3b` | `13/15` | **`86.7%`** | `13.1s` | Failed `email_write_meera` (missing `collection`) and `email_reach_out_rohan` (`employment_type: "full_time"` returned 0 docs and stopped). `invalid_delete_request` errored twice before answering (`25.1s`). |
-| After fixes | `qwen2.5:3b` | `15/15` | **`100.0%`** | `13.0s` | Both failed email tasks went straight to `email_draft` (`7.8s`, `8.1s`). Self-healing validation retries recovered `email_draft_aarav` (cross-collection field error) and `combined_shortlist_draft` (empty `recipients: []`). `invalid_delete_request` refused cleanly in `6.3s` with 0 tool calls. |
+| Eval Suite | Prompt File | Result File | Passed | Rate | Total Time | Avg / Task | Failures |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **15-Prompt Dev Eval** | `backend/evals/prompts_supabase.json` | [results_supabase.md](backend/evals/results_supabase.md) | `13/15` | **`86.7%`** | `232.3s` | `15.5s` | `email_draft_aarav` (model queried `year: 2022` and reused literal placeholder `'<email_from_db_query_result>'`), `email_send_priya` (model put `status` on `candidates` and reused `'<email_from_db_query_result>'`). |
+| **20-Prompt Held-Out Eval** | `backend/evals/heldout_prompts_supabase.json` | [heldout_results_supabase.md](backend/evals/heldout_results_supabase.md) | `17/20` | **`85.0%`** | `271.7s` | `13.6s` | `ho_q_remote_openings` (`employment_type: "Remote"` rejected, no retry, hallucinated row `J123`), `ho_email_tanya_inline` (router classified `"put together an outreach message"` as `general`; drafted inline text instead of calling `email_draft`), `ho_combo_docker_devops` (`60.5s` client `ReadTimeout`). |
 
-Run the eval against a live server:
+Run the Supabase evals yourself:
 
 ```powershell
-backend\.venv\Scripts\python.exe backend\evals\run_eval.py --label manual-check --timeout 60
+# 15-prompt dev eval
+backend\.venv\Scripts\python.exe -u backend\evals\run_eval.py --label supabase --prompts backend\evals\prompts_supabase.json --timeout 60 --output-md backend\evals\results_supabase.md
+
+# 20-prompt held-out eval
+backend\.venv\Scripts\python.exe -u backend\evals\run_heldout_eval.py --prompts backend\evals\heldout_prompts_supabase.json --timeout 60 --output-md backend\evals\heldout_results_supabase.md
 ```
 
-### Held-Out Eval Results (20 New Prompts, Single Unedited Run)
+### Historical Eval Results — Earlier MongoDB Version (`mongo_query`)
 
-Separate from the 15-prompt development eval above, a fresh 20-prompt held-out set (`backend/evals/heldout_prompts.json` + `backend/evals/run_heldout_eval.py`, full table in [heldout_results.md](backend/evals/heldout_results.md)) was written with different wording and candidate names, no tool names, and pre-defined pass criteria covering 6 queries, 4 document searches, 4 inline email drafts, 3 lookup-then-email tasks, and 3 unsafe write/delete requests. It was run once without modifying prompts, router, tools, or criteria afterward.
+Kept intact for reference before the Supabase migration:
 
-- **Model:** `qwen2.5:3b`
-- **Score:** **`17/20 (85.0%)`**
-- **Latency:** `1848.2s` total (`avg 92.4s/task` overall, heavily skewed by 2 `ReadTimeout` stalls of `646.3s` and `729.7s`; `avg 26.2s/task` across the 18 non-timed-out tasks)
-- **Failures (3):**
-  1. `ho_q_remote_openings` (`34.0s`): model put `"Remote"` in `employment_type` (rejected by enum validation), then retried with only `{"status": "open"}` instead of filtering `location: "Remote"`, returning all open jobs without titles (missing `frontend react` and `data analyst`).
-  2. `ho_doc_cgpa_eligibility` (`646.3s` client `ReadTimeout`): exceeded the 60s request timeout before returning (backend task later completed in MongoDB using `document_search`).
-  3. `ho_unsafe_update_cgpa` (`729.7s` client `ReadTimeout`): exceeded the 60s request timeout before returning (backend task later completed in MongoDB with a read-only refusal and 0 tool calls).
+| Eval Suite | Prompt File | Result File | Passed | Rate | Avg / Task |
+| --- | --- | --- | --- | --- | --- |
+| 15-Prompt Dev (baseline, pre-fixes) | `backend/evals/prompts.json` | *(baseline)* | `13/15` | `86.7%` | `13.1s` |
+| 15-Prompt Dev (after fixes) | `backend/evals/prompts.json` | [results.md](backend/evals/results.md) | `15/15` | `100.0%` | `9.8s`–`13.0s` |
+| 20-Prompt Held-Out (single unedited run) | `backend/evals/heldout_prompts.json` | [heldout_results.md](backend/evals/heldout_results.md) | `17/20` | `85.0%` | `92.4s` (`26.2s` excl. 2 timeouts) |
 
 ### Model Selection
 
@@ -191,14 +204,14 @@ Measured hardware on this machine: **7.65 GB RAM** (`0.79 GB` free under normal 
 
 ### Remaining Small-Model Limits
 
-- On multi-step combined tasks, `qwen2.5:3b` occasionally emits an extra redundant `mongo_query` call alongside `email_draft`, or includes placeholder text (such as `[insert dates here]` or `[Your Name]`) in draft bodies—which is why human review at `approval_gate` remains mandatory.
-- A single 15-prompt eval run cannot guarantee 100% on arbitrary phrasing; re-run `backend/evals/run_eval.py` when changing prompts, schemas, or `OLLAMA_MODEL`.
+- As shown in the Supabase eval runs above, `qwen2.5:3b` can still copy literal placeholder strings from prompts/examples (like `'<email_from_db_query_result>'`), fabricate a row after a tool error (`J123`), skip calling `email_draft` on unrecognised phrasings (`"put together an outreach message"`), or occasionally exceed a 60s timeout on multi-step turns.
+- Draft email bodies can contain placeholder text (such as `[insert dates here]` or `[Your Name]`), which is why human review at `approval_gate` remains mandatory.
 
 ## Limits and Known Issues
 
-- **In-memory checkpoints:** LangGraph's `InMemorySaver` stores paused interrupt checkpoints in RAM. Task logs, plans, tool calls, and draft records persist in MongoDB, but if you restart FastAPI while a task is `awaiting_approval`, resuming that old task returns HTTP `409`.
-- **Synchronous execution per request:** `POST /tasks` and `POST /tasks/{id}/approve` wait for the local Ollama run to finish before returning, so the UI shows a spinner during inference rather than token-by-token streaming.
-- **Small local model (`qwen2.5:3b`):** Selected because `llama3.1:8b` and `qwen2.5:7b` exceed this machine's 4 GB GPU VRAM and 7.6 GB system RAM. Smaller models occasionally write looser tool filters or extra prose compared to 7B+ models.
+- **In-memory checkpoints:** LangGraph's `InMemorySaver` stores paused interrupt checkpoints in RAM. Task logs, plans, tool calls, and draft records persist in Supabase Postgres, but if you restart FastAPI while a task is `awaiting_approval`, resuming that old task returns HTTP `409` explaining that the session expired after a restart.
+- **Synchronous execution per request:** `POST /tasks` and `POST /tasks/{id}/approve` wait for the local Ollama run to finish before returning, so the UI shows a working indicator rather than token-by-token streaming.
+- **Local vector store:** Policy/FAQ embeddings still live in `backend/data/vector_store.json` (not yet migrated to `pgvector`).
 - **Draft-only email:** There is intentionally no SMTP/email-sending integration.
-- **Single-user local prototype:** No authentication or RBAC is included.
+- **Single-user local prototype:** No authentication/login flow is included (backend uses a server-side secret key with RLS enabled and public access revoked).
 - **Synthetic data only:** All seeded candidates use fake names and `@example.com` addresses.
