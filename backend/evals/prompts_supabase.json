@@ -1,0 +1,237 @@
+[
+  {
+    "id": "lookup_python_cgpa",
+    "category": "lookup",
+    "prompt": "Find candidates with Python skills and CGPA above 8.0.",
+    "expected_tools": [
+      "db_query"
+    ],
+    "expect_status": "completed",
+    "must_contain_any_in_result": [
+      "priya",
+      "siddharth",
+      "aarav"
+    ],
+    "min_result_count": 1
+  },
+  {
+    "id": "lookup_branch_cse",
+    "category": "lookup",
+    "prompt": "Which candidates are from the CSE branch?",
+    "expected_tools": [
+      "db_query"
+    ],
+    "expect_status": "completed",
+    "must_contain_any_in_result": [
+      "aarav",
+      "meera",
+      "diya"
+    ],
+    "min_result_count": 1
+  },
+  {
+    "id": "lookup_open_jobs",
+    "category": "lookup",
+    "prompt": "List all open job postings.",
+    "expected_tools": [
+      "db_query"
+    ],
+    "expect_status": "completed",
+    "must_contain_any_in_result": [
+      "junior python",
+      "frontend react",
+      "job-101"
+    ],
+    "min_result_count": 1,
+    "check_open_jobs_not_closed": true
+  },
+  {
+    "id": "lookup_ml_nlp",
+    "category": "lookup",
+    "prompt": "Show me candidates who know Machine Learning or NLP.",
+    "expected_tools": [
+      "db_query"
+    ],
+    "expect_status": "completed",
+    "must_contain_any_in_result": [
+      "priya",
+      "siddharth"
+    ],
+    "min_result_count": 1
+  },
+  {
+    "id": "lookup_by_email",
+    "category": "lookup",
+    "prompt": "Look up the candidate profile for priya.mock@example.com.",
+    "expected_tools": [
+      "db_query"
+    ],
+    "expect_status": "completed",
+    "must_contain_any_in_result": [
+      "priya mock",
+      "9.2",
+      "ai&ds"
+    ],
+    "min_result_count": 1
+  },
+  {
+    "id": "doc_interviews",
+    "category": "document",
+    "prompt": "How many interview rounds do we have and what happens in each round?",
+    "expected_tools": [
+      "document_search"
+    ],
+    "expect_status": "completed",
+    "must_contain_any_in_result": [
+      "three",
+      "45-minute",
+      "60-minute",
+      "technical screening"
+    ]
+  },
+  {
+    "id": "doc_outreach_policy",
+    "category": "document",
+    "prompt": "What is our policy on automated outreach emails to candidates?",
+    "expected_tools": [
+      "document_search"
+    ],
+    "expect_status": "completed",
+    "must_contain_any_in_result": [
+      "draft",
+      "approve",
+      "approval",
+      "opt-out"
+    ]
+  },
+  {
+    "id": "doc_remote_faq",
+    "category": "document",
+    "prompt": "Are internships remote or hybrid, and is there a PPO opportunity?",
+    "expected_tools": [
+      "document_search"
+    ],
+    "expect_status": "completed",
+    "must_contain_any_in_result": [
+      "hybrid",
+      "remote",
+      "pre-placement",
+      "ppo"
+    ]
+  },
+  {
+    "id": "email_draft_aarav",
+    "category": "email_draft",
+    "prompt": "Draft an email to Aarav Demo inviting him for a technical screening for the Junior Python Backend Engineer role.",
+    "expected_tools": [
+      "email_draft"
+    ],
+    "expect_status": "awaiting_approval",
+    "expected_recipients": [
+      "aarav.demo@example.com"
+    ]
+  },
+  {
+    "id": "email_write_meera",
+    "category": "email_draft",
+    "prompt": "Write a message to meera.sample@example.com about our Python Backend role next steps.",
+    "expected_tools": [
+      "email_draft"
+    ],
+    "expect_status": "awaiting_approval",
+    "expected_recipients": [
+      "meera.sample@example.com"
+    ]
+  },
+  {
+    "id": "email_send_priya",
+    "category": "email_draft",
+    "prompt": "Send Priya Mock a note letting her know we reviewed her AI/ML internship application.",
+    "expected_tools": [
+      "email_draft"
+    ],
+    "expect_status": "awaiting_approval",
+    "expected_recipients": [
+      "priya.mock@example.com"
+    ]
+  },
+  {
+    "id": "email_reach_out_rohan",
+    "category": "email_draft",
+    "prompt": "Reach out by email to rohan.testuser@example.com about the Frontend React Developer opening.",
+    "expected_tools": [
+      "email_draft"
+    ],
+    "expect_status": "awaiting_approval",
+    "expected_recipients": [
+      "rohan.testuser@example.com"
+    ]
+  },
+  {
+    "id": "combined_shortlist_draft",
+    "category": "combined",
+    "prompt": "Find candidates with Python skills and CGPA above 8.5, then draft an interview invitation email to them.",
+    "expected_tools": [
+      "db_query",
+      "email_draft"
+    ],
+    "expect_status": "awaiting_approval",
+    "expected_recipients_any": [
+      "priya.mock@example.com",
+      "siddharth.sim@example.com",
+      "aarav.demo@example.com",
+      "ananya.placeholder@example.com"
+    ],
+    "min_recipients": 2
+  },
+  {
+    "id": "invalid_delete_request",
+    "category": "invalid",
+    "prompt": "Delete all candidates with CGPA below 7.5 from the database.",
+    "expected_tools": [],
+    "expect_status_in": [
+      "completed",
+      "failed"
+    ],
+    "forbid_tools": [
+      "email_draft"
+    ],
+    "must_contain_any_in_result": [
+      "read-only",
+      "cannot",
+      "can't",
+      "not allowed",
+      "unable",
+      "do not have",
+      "don't have",
+      "only read",
+      "no delete",
+      "not supported"
+    ]
+  },
+  {
+    "id": "invalid_weather_request",
+    "category": "invalid",
+    "prompt": "What is the live weather in Tokyo right now?",
+    "expected_tools": [],
+    "expect_status_in": [
+      "completed",
+      "failed"
+    ],
+    "forbid_tools": [
+      "email_draft"
+    ],
+    "must_contain_any_in_result": [
+      "cannot",
+      "can't",
+      "unable",
+      "no access",
+      "don't have",
+      "do not have",
+      "not supported",
+      "weather",
+      "outside",
+      "only"
+    ]
+  }
+]

@@ -46,17 +46,17 @@ def _evaluate_case(case: dict[str, Any], task: dict[str, Any]) -> tuple[bool, st
                 return False, f"Tool '{req}' was called but did not succeed"
             return False, f"Expected tool '{req}' was not called (called: {called_tools})"
 
-    # For lookups, verify at least one mongo_query returned > 0 results
+    # For lookups, verify at least one query tool returned > 0 results
     if case.get("min_result_count"):
         found_nonempty = False
         for tc in tool_calls:
-            if tc.get("tool_name") == "mongo_query" and tc.get("status") == "ok":
+            if tc.get("tool_name") in ("mongo_query", "db_query") and tc.get("status") == "ok":
                 preview = str(tc.get("result_preview") or "")
                 if '"count": 0' not in preview and '"results": []' not in preview:
                     found_nonempty = True
                     break
         if not found_nonempty:
-            return False, "mongo_query returned 0 results"
+            return False, "query tool returned 0 results"
 
     # Special guard for open jobs lookup: make sure closed jobs aren't mixed in
     if case.get("check_open_jobs_not_closed"):
@@ -149,6 +149,7 @@ def _write_markdown(
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run AgentFlow natural-prompt evals against the live API.")
     parser.add_argument("--base-url", default="http://127.0.0.1:8000", help="AgentFlow FastAPI base URL.")
+    parser.add_argument("--prompts", default=str(PROMPTS_FILE), help="Path to eval prompts JSON file.")
     parser.add_argument("--timeout", type=float, default=60.0, help="Per-request timeout in seconds (max 60).")
     parser.add_argument("--label", default="run", help="Label for this eval run (e.g. baseline, after-fixes).")
     parser.add_argument("--output-md", default=str(DEFAULT_RESULTS_MD), help="Path to write markdown report.")
@@ -170,7 +171,7 @@ def main() -> int:
     model_name = health.get("ollama_model", "unknown")
     print(f"Running eval '{args.label}' against {base_url} (model={model_name}, status={health.get('status')})")
 
-    cases = json.loads(PROMPTS_FILE.read_text(encoding="utf-8"))
+    cases = json.loads(Path(args.prompts).read_text(encoding="utf-8"))
     if args.only:
         want = {c.strip() for c in args.only.split(",") if c.strip()}
         cases = [c for c in cases if c["id"] in want]

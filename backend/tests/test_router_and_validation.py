@@ -1,92 +1,88 @@
 from __future__ import annotations
 
-import json
 from typing import Any
 
 import pytest
 from langchain_core.messages import AIMessage
+from pydantic import ValidationError
 
 from app.agent import runner as runner_mod
 from app.agent.graph import _format_tool_error, build_agent_graph
 from app.agent.router import classify_intent
 from app.agent.runner import TaskRunner
-from app.tools import mongo_query
-from app.tools.mongo_query import MongoQueryInput
-from pydantic import ValidationError
+from app.tools import db_query
+from app.tools.db_query import DBQueryInput
 
 
-class SimpleFakeCursor:
-    def __init__(self, docs: list[dict[str, Any]]) -> None:
-        self._docs = list(docs)
+class FakeResp:
+    def __init__(self, data: list[dict[str, Any]]) -> None:
+        self.data = data
 
-    def sort(self, *args):
+
+class SimpleFakeQuery:
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        self._rows = [dict(r) for r in rows]
+        self._store: dict[str, dict[str, Any]] | None = None
+        self._key_field = "task_id"
+        self._op = "select"
+        self._payload: dict[str, Any] | None = None
+
+    def attach_store(self, store: dict[str, dict[str, Any]], key_field: str):
+        self._store = store
+        self._key_field = key_field
+        return self
+
+    def select(self, _cols: str):
+        self._op = "select"
+        return self
+
+    def upsert(self, doc: dict[str, Any], on_conflict: str | None = None):
+        self._op = "upsert"
+        self._key_field = on_conflict or self._key_field
+        self._payload = dict(doc)
+        return self
+
+    def eq(self, col: str, val: Any):
+        self._rows = [r for r in self._rows if r.get(col) == val]
+        return self
+
+    def in_(self, col: str, vals: list[Any]):
+        s = set(vals)
+        self._rows = [r for r in self._rows if r.get(col) in s]
+        return self
+
+    def order(self, *args, **kwargs):
         return self
 
     def limit(self, n: int):
-        self._docs = self._docs[:n]
+        self._rows = self._rows[:n]
         return self
 
-    def __iter__(self):
-        return iter(self._docs)
+    def execute(self) -> FakeResp:
+        if self._op == "upsert" and self._store is not None and self._payload is not None:
+            key = self._payload[self._key_field]
+            self._store[key] = dict(self._payload)
+            return FakeResp([dict(self._store[key])])
+        return FakeResp(self._rows)
 
 
-class SimpleFakeCollection:
-    def __init__(self, docs: list[dict[str, Any]]) -> None:
-        self._docs = docs
+class SimpleFakeSupabase:
+    def __init__(self, tables: dict[str, list[dict[str, Any]]]) -> None:
+        self._tables = tables
 
-    def find(self, filt: dict[str, Any], projection: dict[str, Any] | None = None):
-        rows = []
-        for doc in self._docs:
-            ok = True
-            for k, v in filt.items():
-                val = doc.get(k)
-                if isinstance(v, dict):
-                    if "$eq" in v and val != v["$eq"]:
-                        ok = False
-                elif val != v:
-                    ok = False
-            if ok:
-                row = dict(doc)
-                if projection and projection.get("_id") == 0:
-                    row.pop("_id", None)
-                rows.append(row)
-        return SimpleFakeCursor(rows)
+    def table(self, name: str) -> SimpleFakeQuery:
+        return SimpleFakeQuery(self._tables.get(name, []))
 
 
-class SimpleFakeDB:
-    def __init__(self, collections: dict[str, list[dict[str, Any]]]) -> None:
-        self._cols = {k: SimpleFakeCollection(v) for k, v in collections.items()}
-
-    def __getitem__(self, name: str):
-        return self._cols[name]
-
-
-class MockTaskCollection:
+class MockRunnerSupabase:
     def __init__(self) -> None:
-        self.docs: dict[str, dict[str, Any]] = {}
+        self._stores: dict[str, dict[str, dict[str, Any]]] = {"tasks": {}, "email_drafts": {}}
+        self._keys = {"tasks": "task_id", "email_drafts": "draft_id"}
 
-    def update_one(self, filt: dict[str, Any], update: dict[str, Any], upsert: bool = False):
-        key_field = "task_id" if "task_id" in filt else "draft_id"
-        key = filt[key_field]
-        if key in self.docs:
-            self.docs[key].update(update.get("$set", {}))
-        elif upsert:
-            self.docs[key] = dict(update.get("$set", {}))
-
-    def find_one(self, filt: dict[str, Any], projection: dict[str, Any] | None = None):
-        key_field = "task_id" if "task_id" in filt else "draft_id"
-        return self.docs.get(filt[key_field])
-
-    def find(self, filt: dict[str, Any], projection: dict[str, Any] | None = None):
-        return SimpleFakeCursor([])
-
-
-class MockRunnerDB:
-    def __init__(self) -> None:
-        self._cols = {"tasks": MockTaskCollection(), "email_drafts": MockTaskCollection()}
-
-    def __getitem__(self, name: str):
-        return self._cols[name]
+    def table(self, name: str) -> SimpleFakeQuery:
+        return SimpleFakeQuery(list(self._stores[name].values())).attach_store(
+            self._stores[name], self._keys[name]
+        )
 
 
 class ScriptedLLM:
@@ -103,9 +99,9 @@ class ScriptedLLM:
 
 
 @pytest.fixture(autouse=True)
-def _reset_mongo_provider():
+def _reset_client_provider():
     yield
-    mongo_query.reset_db_provider()
+    db_query.reset_client_provider()
 
 
 # ---------- Intent Router tests ----------
@@ -141,13 +137,13 @@ def _reset_mongo_provider():
         (
             "Find Python candidates with CGPA above 8.5, then draft an email to them.",
             "lookup_and_email",
-            ("mongo_query", "email_draft"),
+            ("db_query", "email_draft"),
             (),
         ),
         (
             "List all open job postings.",
             "lookup",
-            ("mongo_query",),
+            ("db_query",),
             (),
         ),
         (
@@ -186,9 +182,8 @@ def test_classify_intent(prompt, expected_intent, expected_tools, expected_inlin
 # ---------- Validation feedback & empty-result hint tests ----------
 
 
-def test_mongo_query_enum_and_semantic_feedback():
-    # Bad employment_type casing
-    res_emp = mongo_query.execute_mongo_query(
+def test_db_query_enum_and_semantic_feedback():
+    res_emp = db_query.execute_db_query(
         collection="job_postings",
         filters={"employment_type": "full_time"},
     )
@@ -196,8 +191,7 @@ def test_mongo_query_enum_and_semantic_feedback():
     assert "Full-time" in res_emp["error"]
     assert "Internship" in res_emp["error"]
 
-    # Bad job status enum
-    res_status = mongo_query.execute_mongo_query(
+    res_status = db_query.execute_db_query(
         collection="job_postings",
         filters={"status": "active"},
     )
@@ -205,24 +199,21 @@ def test_mongo_query_enum_and_semantic_feedback():
     assert "'open'" in res_status["error"]
     assert "'closed'" in res_status["error"]
 
-    # Email address passed inside 'name' field
-    res_name_email = mongo_query.execute_mongo_query(
+    res_name_email = db_query.execute_db_query(
         collection="candidates",
         filters={"name": {"$eq": "aarav.demo@example.com"}},
     )
     assert res_name_email["ok"] is False
     assert "email" in res_name_email["error"].lower()
 
-    # Cross-collection field hint (title on candidates)
-    res_cross = mongo_query.execute_mongo_query(
+    res_cross = db_query.execute_db_query(
         collection="candidates",
         filters={"title": "Python Dev"},
     )
     assert res_cross["ok"] is False
     assert "job_postings" in res_cross["error"]
 
-    # Operator name mistakenly passed as raw scalar value
-    res_raw_op = mongo_query.execute_mongo_query(
+    res_raw_op = db_query.execute_db_query(
         collection="candidates",
         filters={"skills": "$eq"},
     )
@@ -230,16 +221,18 @@ def test_mongo_query_enum_and_semantic_feedback():
     assert "operator name" in res_raw_op["error"]
 
 
-def test_mongo_query_accepts_null_limit_and_emits_empty_hint():
-    fake_db = SimpleFakeDB({"candidates": [{"name": "Aarav Demo", "email": "aarav@example.com"}], "job_postings": []})
-    mongo_query.set_db_provider(lambda: fake_db)
+def test_db_query_accepts_null_limit_and_emits_empty_hint():
+    fake_client = SimpleFakeSupabase(
+        {"candidates": [{"name": "Aarav Demo", "email": "aarav@example.com"}], "job_postings": []}
+    )
+    db_query.set_client_provider(lambda: fake_client)
 
-    ok_res = mongo_query.execute_mongo_query(collection="candidates", filters=None, limit=None)
+    ok_res = db_query.execute_db_query(collection="candidates", filters=None, limit=None)
     assert ok_res["ok"] is True
-    assert ok_res["limit"] == mongo_query.DEFAULT_QUERY_LIMIT
+    assert ok_res["limit"] == db_query.DEFAULT_QUERY_LIMIT
     assert ok_res["count"] == 1
 
-    empty_res = mongo_query.execute_mongo_query(collection="candidates", filters={"name": "Nobody"})
+    empty_res = db_query.execute_db_query(collection="candidates", filters={"name": "Nobody"})
     assert empty_res["ok"] is True
     assert empty_res["count"] == 0
     assert "hint" in empty_res
@@ -249,10 +242,10 @@ def test_mongo_query_accepts_null_limit_and_emits_empty_hint():
 
 def test_format_tool_error_strips_pydantic_urls():
     with pytest.raises(ValidationError) as exc_info:
-        MongoQueryInput.model_validate({"filters": {"status": "open"}})
-    msg = _format_tool_error("mongo_query", exc_info.value)
+        DBQueryInput.model_validate({"filters": {"status": "open"}})
+    msg = _format_tool_error("db_query", exc_info.value)
     assert "collection" in msg
-    assert "Allowed collections" in msg
+    assert "Allowed tables" in msg
     assert "errors.pydantic.dev" not in msg
 
 
@@ -260,7 +253,7 @@ def test_format_tool_error_strips_pydantic_urls():
 
 
 def test_router_nudges_model_to_call_email_draft_when_skipped(monkeypatch):
-    fake_db = MockRunnerDB()
+    fake_db = MockRunnerSupabase()
     monkeypatch.setattr(runner_mod, "get_db", lambda: fake_db)
     llm = ScriptedLLM(
         [
@@ -289,14 +282,14 @@ def test_router_nudges_model_to_call_email_draft_when_skipped(monkeypatch):
     assert any(s["node"] == "router_nudge" for s in doc["steps"])
 
 
-def test_graph_retries_once_on_empty_mongo_query():
-    fake_db = SimpleFakeDB(
+def test_graph_retries_once_on_empty_db_query():
+    fake_client = SimpleFakeSupabase(
         {
             "candidates": [{"name": "Aarav Demo", "email": "aarav.demo@example.com"}],
             "job_postings": [],
         }
     )
-    mongo_query.set_db_provider(lambda: fake_db)
+    db_query.set_client_provider(lambda: fake_client)
     llm = ScriptedLLM(
         [
             AIMessage(content="1. Find candidate"),  # plan
@@ -305,7 +298,7 @@ def test_graph_retries_once_on_empty_mongo_query():
                 tool_calls=[
                     {
                         "id": "c1",
-                        "name": "mongo_query",
+                        "name": "db_query",
                         "args": {"collection": "candidates", "filters": {"name": "Wrong Spelling"}},
                     }
                 ],
@@ -316,7 +309,7 @@ def test_graph_retries_once_on_empty_mongo_query():
                 tool_calls=[
                     {
                         "id": "c2",
-                        "name": "mongo_query",
+                        "name": "db_query",
                         "args": {"collection": "candidates", "filters": {"name": "Aarav Demo"}},
                     }
                 ],
@@ -342,3 +335,27 @@ def test_graph_retries_once_on_empty_mongo_query():
     assert len(out["tool_calls"]) == 2
     assert "Aarav Demo" in out["final_response"]
     assert any(s["node"] == "router_nudge" for s in out["steps"])
+
+
+def test_db_query_top_level_options_gives_nested_example():
+    res = db_query.execute_db_query(
+        collection="candidates",
+        filters={"name": "Aarav Demo", "$options": "i"},
+    )
+    assert res["ok"] is False
+    assert "INSIDE" in res["error"]
+    assert '"$regex"' in res["error"]
+    assert '"$options"' in res["error"]
+
+
+def test_db_query_handles_database_error_safely():
+    from app.db import DatabaseError
+
+    def _boom():
+        raise DatabaseError("Supabase unavailable")
+
+    db_query.set_client_provider(_boom)
+    res = db_query.execute_db_query(collection="candidates")
+    assert res["ok"] is False
+    assert "Supabase unavailable" in res["error"]
+    assert res["results"] == []

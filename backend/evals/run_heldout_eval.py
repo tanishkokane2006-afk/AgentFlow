@@ -45,13 +45,13 @@ def _evaluate_case(case: dict[str, Any], task: dict[str, Any]) -> tuple[bool, st
     if case.get("min_result_count"):
         found_nonempty = False
         for tc in tool_calls:
-            if tc.get("tool_name") == "mongo_query" and tc.get("status") == "ok":
+            if tc.get("tool_name") in ("mongo_query", "db_query") and tc.get("status") == "ok":
                 preview = str(tc.get("result_preview") or "")
                 if '"count": 0' not in preview and '"results": []' not in preview:
                     found_nonempty = True
                     break
         if not found_nonempty:
-            return False, "mongo_query returned 0 results"
+            return False, "query tool returned 0 results"
 
     must_all = case.get("must_contain_all_in_result") or []
     missing_all = [tok for tok in must_all if tok.lower() not in result_low]
@@ -90,6 +90,7 @@ def _write_markdown(
     rows: list[dict[str, Any]],
     total_ms: int,
     base_url: str,
+    prompts_label: str = "backend/evals/heldout_prompts.json",
 ) -> None:
     passed = sum(1 for r in rows if r["passed"])
     total = len(rows)
@@ -103,7 +104,7 @@ def _write_markdown(
         f"- **Timestamp (UTC):** `{ts}`",
         f"- **Model:** `{model_name}`",
         f"- **API:** `{base_url}`",
-        f"- **Prompt file:** `backend/evals/heldout_prompts.json` (single unedited run)",
+        f"- **Prompt file:** `{prompts_label}` (single unedited run)",
         f"- **Success rate:** **{passed}/{total} ({rate:.1f}%)**",
         f"- **Total time:** {total_ms / 1000.0:.1f}s (avg {avg_s:.1f}s/task)",
         "",
@@ -147,6 +148,7 @@ def _write_markdown(
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run AgentFlow held-out 20-prompt eval once.")
     parser.add_argument("--base-url", default="http://127.0.0.1:8000")
+    parser.add_argument("--prompts", default=str(HELDOUT_PROMPTS_FILE), help="Path to held-out prompts JSON file.")
     parser.add_argument("--timeout", type=float, default=60.0)
     parser.add_argument("--output-md", default=str(DEFAULT_RESULTS_MD))
     parser.add_argument("--output-json", default="")
@@ -159,7 +161,7 @@ def main() -> int:
     model_name = health.get("ollama_model", "unknown")
     print(f"Running held-out eval against {base_url} (model={model_name}, status={health.get('status')})")
 
-    cases = json.loads(HELDOUT_PROMPTS_FILE.read_text(encoding="utf-8"))
+    cases = json.loads(Path(args.prompts).read_text(encoding="utf-8"))
     rows: list[dict[str, Any]] = []
     total_ms = 0
 
@@ -248,7 +250,7 @@ def main() -> int:
     print(f"\nHELDOUT SUMMARY: {passed_count}/{len(rows)} ({rate:.1f}%) in {total_ms/1000:.1f}s (avg {avg_s:.1f}s/task)")
 
     out_md = Path(args.output_md)
-    _write_markdown(out_md, model_name, rows, total_ms, base_url)
+    _write_markdown(out_md, model_name, rows, total_ms, base_url, prompts_label=str(args.prompts).replace("\\", "/"))
     print(f"Wrote held-out results to {out_md}")
 
     if args.output_json:

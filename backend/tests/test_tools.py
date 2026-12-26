@@ -1,103 +1,136 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from app.tools import document_search, email_draft, mongo_query
+from app.tools import db_query, document_search, email_draft
 
 
-class FakeCursor:
-    def __init__(self, docs: list[dict[str, Any]]) -> None:
-        self._docs = list(docs)
+class FakeResponse:
+    def __init__(self, data: list[dict[str, Any]]) -> None:
+        self.data = data
 
-    def sort(self, spec):
-        key, direction = spec[0]
-        self._docs.sort(key=lambda d: d.get(key, 0), reverse=(direction == -1))
+
+class FakeTableQuery:
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        self._rows = [dict(r) for r in rows]
+        self._select_cols: list[str] | None = None
+        self._order_col: str | None = None
+        self._order_desc: bool = False
+        self._limit_val: int | None = None
+
+    def select(self, cols: str):
+        if cols != "*":
+            self._select_cols = [c.strip() for c in cols.split(",") if c.strip()]
+        return self
+
+    def eq(self, col: str, val: Any):
+        self._rows = [r for r in self._rows if r.get(col) == val]
+        return self
+
+    def neq(self, col: str, val: Any):
+        self._rows = [r for r in self._rows if r.get(col) != val]
+        return self
+
+    def gt(self, col: str, val: Any):
+        self._rows = [r for r in self._rows if r.get(col) is not None and r.get(col) > val]
+        return self
+
+    def gte(self, col: str, val: Any):
+        self._rows = [r for r in self._rows if r.get(col) is not None and r.get(col) >= val]
+        return self
+
+    def lt(self, col: str, val: Any):
+        self._rows = [r for r in self._rows if r.get(col) is not None and r.get(col) < val]
+        return self
+
+    def lte(self, col: str, val: Any):
+        self._rows = [r for r in self._rows if r.get(col) is not None and r.get(col) <= val]
+        return self
+
+    def in_(self, col: str, vals: list[Any]):
+        s = set(vals)
+        self._rows = [r for r in self._rows if r.get(col) in s]
+        return self
+
+    def overlaps(self, col: str, vals: list[Any]):
+        s = set(vals)
+        self._rows = [r for r in self._rows if isinstance(r.get(col), list) and any(x in s for x in r[col])]
+        return self
+
+    def contains(self, col: str, vals: list[Any]):
+        self._rows = [
+            r for r in self._rows if isinstance(r.get(col), list) and all(x in r[col] for x in vals)
+        ]
+        return self
+
+    def ilike(self, col: str, pattern: str):
+        regex = "^" + re.escape(pattern).replace("%", ".*") + "$"
+        self._rows = [r for r in self._rows if re.search(regex, str(r.get(col) or ""), re.IGNORECASE)]
+        return self
+
+    def like(self, col: str, pattern: str):
+        regex = "^" + re.escape(pattern).replace("%", ".*") + "$"
+        self._rows = [r for r in self._rows if re.search(regex, str(r.get(col) or ""))]
+        return self
+
+    def order(self, col: str, desc: bool = False):
+        self._order_col = col
+        self._order_desc = desc
         return self
 
     def limit(self, n: int):
-        self._docs = self._docs[:n]
+        self._limit_val = n
         return self
 
-    def __iter__(self):
-        return iter(self._docs)
+    def execute(self) -> FakeResponse:
+        rows = list(self._rows)
+        if self._order_col is not None:
+            rows.sort(key=lambda r: r.get(self._order_col, 0), reverse=self._order_desc)
+        if self._limit_val is not None:
+            rows = rows[: self._limit_val]
+        if self._select_cols is not None:
+            rows = [{k: r.get(k) for k in self._select_cols if k in r} for r in rows]
+        return FakeResponse(rows)
 
 
-class FakeCollection:
-    def __init__(self, docs: list[dict[str, Any]]) -> None:
-        self._docs = docs
+class FakeSupabaseClient:
+    def __init__(self, tables: dict[str, list[dict[str, Any]]]) -> None:
+        self._tables = tables
 
-    def find(self, filt: dict[str, Any], projection: dict[str, Any] | None = None):
-        def matches(doc: dict[str, Any]) -> bool:
-            for k, v in filt.items():
-                val = doc.get(k)
-                if isinstance(v, dict):
-                    for op, target in v.items():
-                        if op == "$gt" and not (val is not None and val > target):
-                            return False
-                        if op == "$gte" and not (val is not None and val >= target):
-                            return False
-                        if op == "$lt" and not (val is not None and val < target):
-                            return False
-                        if op == "$in":
-                            if isinstance(val, list):
-                                if not any(item in target for item in val):
-                                    return False
-                            elif val not in target:
-                                return False
-                        if op == "$eq" and val != target:
-                            return False
-                else:
-                    if val != v:
-                        return False
-            return True
-
-        rows = []
-        for d in self._docs:
-            if matches(d):
-                row = dict(d)
-                if projection and projection.get("_id") == 0:
-                    row.pop("_id", None)
-                rows.append(row)
-        return FakeCursor(rows)
-
-
-class FakeDB:
-    def __init__(self, collections: dict[str, list[dict[str, Any]]]) -> None:
-        self._collections = {k: FakeCollection(v) for k, v in collections.items()}
-
-    def __getitem__(self, name: str) -> FakeCollection:
-        return self._collections[name]
+    def table(self, name: str) -> FakeTableQuery:
+        return FakeTableQuery(self._tables.get(name, []))
 
 
 @pytest.fixture(autouse=True)
 def reset_tool_providers():
     yield
-    mongo_query.reset_db_provider()
+    db_query.reset_client_provider()
     document_search.reset_document_search_deps()
 
 
-# ---------- mongo_query tests ----------
+# ---------- db_query tests ----------
 
 
-def test_mongo_query_filters_and_sorts_candidates():
-    fake_db = FakeDB(
+def test_db_query_filters_and_sorts_candidates():
+    fake_client = FakeSupabaseClient(
         {
             "candidates": [
-                {"_id": "1", "name": "Alice", "email": "alice@example.com", "skills": ["Python", "SQL"], "cgpa": 8.8},
-                {"_id": "2", "name": "Bob", "email": "bob@example.com", "skills": ["Java"], "cgpa": 9.0},
-                {"_id": "3", "name": "Cara", "email": "cara@example.com", "skills": ["Python"], "cgpa": 7.1},
-                {"_id": "4", "name": "Dan", "email": "dan@example.com", "skills": ["Python", "FastAPI"], "cgpa": 9.1},
+                {"id": 1, "name": "Alice", "email": "alice@example.com", "skills": ["Python", "SQL"], "cgpa": 8.8},
+                {"id": 2, "name": "Bob", "email": "bob@example.com", "skills": ["Java"], "cgpa": 9.0},
+                {"id": 3, "name": "Cara", "email": "cara@example.com", "skills": ["Python"], "cgpa": 7.1},
+                {"id": 4, "name": "Dan", "email": "dan@example.com", "skills": ["Python", "FastAPI"], "cgpa": 9.1},
             ],
             "job_postings": [],
         }
     )
-    mongo_query.set_db_provider(lambda: fake_db)
+    db_query.set_client_provider(lambda: fake_client)
 
-    res = mongo_query.execute_mongo_query(
+    res = db_query.execute_db_query(
         collection="candidates",
         filters={"skills": {"$in": ["Python"]}, "cgpa": {"$gt": 7.5}},
         limit=10,
@@ -107,11 +140,11 @@ def test_mongo_query_filters_and_sorts_candidates():
     assert res["ok"] is True
     assert res["count"] == 2
     assert [r["name"] for r in res["results"]] == ["Dan", "Alice"]
-    assert "_id" not in res["results"][0]
+    assert "id" not in res["results"][0]
 
 
-def test_mongo_query_caps_limit():
-    fake_db = FakeDB(
+def test_db_query_caps_limit():
+    fake_client = FakeSupabaseClient(
         {
             "candidates": [
                 {"name": f"Cand{i}", "email": f"c{i}@example.com", "skills": ["Python"], "cgpa": 8.0}
@@ -120,16 +153,16 @@ def test_mongo_query_caps_limit():
             "job_postings": [],
         }
     )
-    mongo_query.set_db_provider(lambda: fake_db)
+    db_query.set_client_provider(lambda: fake_client)
 
-    res = mongo_query.execute_mongo_query(collection="candidates", limit=100)
+    res = db_query.execute_db_query(collection="candidates", limit=100)
     assert res["ok"] is True
-    assert res["limit"] == mongo_query.MAX_QUERY_LIMIT
-    assert res["count"] == mongo_query.MAX_QUERY_LIMIT
+    assert res["limit"] == db_query.MAX_QUERY_LIMIT
+    assert res["count"] == db_query.MAX_QUERY_LIMIT
 
 
-def test_mongo_query_accepts_null_sort_order_from_llm():
-    fake_db = FakeDB(
+def test_db_query_accepts_null_sort_order_from_llm():
+    fake_client = FakeSupabaseClient(
         {
             "candidates": [
                 {"name": "Alice", "email": "alice@example.com", "skills": ["Python"], "cgpa": 8.8}
@@ -137,8 +170,8 @@ def test_mongo_query_accepts_null_sort_order_from_llm():
             "job_postings": [],
         }
     )
-    mongo_query.set_db_provider(lambda: fake_db)
-    raw = mongo_query.mongo_query_tool.invoke(
+    db_query.set_client_provider(lambda: fake_client)
+    raw = db_query.db_query_tool.invoke(
         {"collection": "candidates", "filters": {"cgpa": {"$gt": 7.5}}, "sort_by": None, "sort_order": None}
     )
     parsed = json.loads(raw)
@@ -149,8 +182,8 @@ def test_mongo_query_accepts_null_sort_order_from_llm():
 @pytest.mark.parametrize(
     "kwargs",
     [
-        {"collection": "tasks"},  # disallowed collection
-        {"collection": "users"},  # unknown collection
+        {"collection": "tasks"},  # disallowed table
+        {"collection": "users"},  # unknown table
         {"collection": "candidates", "filters": {"$where": "this.cgpa > 8"}},  # top-level $where
         {"collection": "candidates", "filters": {"cgpa": {"$function": "x"}}},  # disallowed operator
         {"collection": "candidates", "filters": {"password": "abc"}},  # disallowed field
@@ -161,16 +194,18 @@ def test_mongo_query_accepts_null_sort_order_from_llm():
         {"collection": "candidates", "limit": 0},  # limit < 1
     ],
 )
-def test_mongo_query_rejects_unsafe_inputs(kwargs):
-    res = mongo_query.execute_mongo_query(**kwargs)
+def test_db_query_rejects_unsafe_inputs(kwargs):
+    res = db_query.execute_db_query(**kwargs)
     assert res["ok"] is False
     assert "error" in res
 
 
-def test_mongo_query_tool_returns_json():
-    fake_db = FakeDB({"candidates": [], "job_postings": [{"code": "JOB-1", "title": "Dev", "status": "open"}]})
-    mongo_query.set_db_provider(lambda: fake_db)
-    raw = mongo_query.mongo_query_tool.invoke({"collection": "job_postings", "filters": {"status": "open"}})
+def test_db_query_tool_returns_json():
+    fake_client = FakeSupabaseClient(
+        {"candidates": [], "job_postings": [{"code": "JOB-1", "title": "Dev", "status": "open"}]}
+    )
+    db_query.set_client_provider(lambda: fake_client)
+    raw = db_query.db_query_tool.invoke({"collection": "job_postings", "filters": {"status": "open"}})
     parsed = json.loads(raw)
     assert parsed["ok"] is True
     assert parsed["count"] == 1

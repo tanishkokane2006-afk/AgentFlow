@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from typing import Any
 
-import pytest
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
 
@@ -11,83 +10,79 @@ from app.agent.runner import TaskRunner
 from app.main import create_app
 
 
-class InMemoryCollection:
-    def __init__(self) -> None:
-        self.docs: dict[str, dict[str, Any]] = {}
-
-    def _key_field(self, filt: dict[str, Any]) -> str | None:
-        for k in ("task_id", "draft_id", "email", "code"):
-            if k in filt:
-                return k
-        return None
-
-    def update_one(self, filt: dict[str, Any], update: dict[str, Any], upsert: bool = False):
-        key_field = self._key_field(filt)
-        if key_field is None:
-            return
-        key = filt[key_field]
-        if key in self.docs:
-            self.docs[key].update(update.get("$set", {}))
-        elif upsert:
-            doc = dict(update.get("$set", {}))
-            self.docs[key] = doc
-
-    def find_one(self, filt: dict[str, Any], projection: dict[str, Any] | None = None):
-        key_field = self._key_field(filt)
-        if key_field is None:
-            return None
-        doc = self.docs.get(filt[key_field])
-        if not doc:
-            return None
-        out = dict(doc)
-        if projection and projection.get("_id") == 0:
-            out.pop("_id", None)
-        return out
-
-    def find(self, filt: dict[str, Any], projection: dict[str, Any] | None = None):
-        rows = []
-        for doc in self.docs.values():
-            ok = True
-            for k, v in filt.items():
-                val = doc.get(k)
-                if isinstance(v, dict) and "$in" in v:
-                    if val not in v["$in"]:
-                        ok = False
-                elif val != v:
-                    ok = False
-            if ok:
-                row = dict(doc)
-                if projection and projection.get("_id") == 0:
-                    row.pop("_id", None)
-                rows.append(row)
-        return InMemoryCursor(rows)
+class FakeResp:
+    def __init__(self, data: list[dict[str, Any]]) -> None:
+        self.data = data
 
 
-class InMemoryCursor:
-    def __init__(self, rows: list[dict[str, Any]]) -> None:
-        self._rows = rows
+class InMemoryTableQuery:
+    def __init__(self, store: dict[str, dict[str, Any]], key_field: str) -> None:
+        self._store = store
+        self._key_field = key_field
+        self._rows: list[dict[str, Any]] | None = None
+        self._op: str = "select"
+        self._payload: dict[str, Any] | None = None
+        self._order_col: str | None = None
+        self._order_desc: bool = False
+        self._limit_val: int | None = None
 
-    def sort(self, field: str, direction: int):
-        self._rows.sort(key=lambda r: r.get(field, ""), reverse=(direction == -1))
+    def select(self, _cols: str):
+        self._op = "select"
+        self._rows = [dict(d) for d in self._store.values()]
+        return self
+
+    def upsert(self, doc: dict[str, Any], on_conflict: str | None = None):
+        self._op = "upsert"
+        self._key_field = on_conflict or self._key_field
+        self._payload = dict(doc)
+        return self
+
+    def eq(self, col: str, val: Any):
+        if self._rows is not None:
+            self._rows = [r for r in self._rows if r.get(col) == val]
+        return self
+
+    def in_(self, col: str, vals: list[Any]):
+        s = set(vals)
+        if self._rows is not None:
+            self._rows = [r for r in self._rows if r.get(col) in s]
+        return self
+
+    def order(self, col: str, desc: bool = False):
+        self._order_col = col
+        self._order_desc = desc
         return self
 
     def limit(self, n: int):
-        self._rows = self._rows[:n]
+        self._limit_val = n
         return self
 
-    def __iter__(self):
-        return iter(self._rows)
+    def execute(self) -> FakeResp:
+        if self._op == "upsert" and self._payload is not None:
+            key = self._payload[self._key_field]
+            if key in self._store:
+                self._store[key].update(self._payload)
+            else:
+                self._store[key] = dict(self._payload)
+            return FakeResp([dict(self._store[key])])
+        rows = list(self._rows or [])
+        if self._order_col is not None:
+            rows.sort(key=lambda r: r.get(self._order_col, ""), reverse=self._order_desc)
+        if self._limit_val is not None:
+            rows = rows[: self._limit_val]
+        return FakeResp(rows)
 
 
-class InMemoryDB:
+class InMemorySupabase:
     def __init__(self) -> None:
-        self.cols = {
-            "tasks": InMemoryCollection(),
-            "email_drafts": InMemoryCollection(),
+        self.stores: dict[str, dict[str, dict[str, Any]]] = {
+            "tasks": {},
+            "email_drafts": {},
         }
+        self.keys = {"tasks": "task_id", "email_drafts": "draft_id"}
 
-    def __getitem__(self, name: str) -> InMemoryCollection:
-        return self.cols[name]
+    def table(self, name: str) -> InMemoryTableQuery:
+        return InMemoryTableQuery(self.stores[name], self.keys[name])
 
 
 class MockLLM:
@@ -107,8 +102,8 @@ class MockLLM:
         return item
 
 
-def _make_client(scripted_responses: list[Any], monkeypatch) -> tuple[TestClient, InMemoryDB]:
-    fake_db = InMemoryDB()
+def _make_client(scripted_responses: list[Any], monkeypatch) -> tuple[TestClient, InMemorySupabase]:
+    fake_db = InMemorySupabase()
     monkeypatch.setattr(runner_mod, "get_db", lambda: fake_db)
     llm = MockLLM(scripted_responses)
     runner = TaskRunner(llm_factory=lambda _tools: llm)
@@ -151,12 +146,10 @@ def test_approve_email_draft_flow(monkeypatch):
 
     task_id = task["task_id"]
 
-    # GET /tasks/{id} returns awaiting_approval state
     get_resp = client.get(f"/tasks/{task_id}")
     assert get_resp.status_code == 200
     assert get_resp.json()["status"] == "awaiting_approval"
 
-    # Approve the pending draft
     approve_resp = client.post(f"/tasks/{task_id}/approve", json={"note": "Looks good"})
     assert approve_resp.status_code == 200
     approved = approve_resp.json()
@@ -166,13 +159,11 @@ def test_approve_email_draft_flow(monkeypatch):
     assert approved["tool_calls"][0]["status"] == "approved"
     assert "finalized" in approved["result"].lower()
 
-    # Approving again should return 409 conflict
     again_resp = client.post(f"/tasks/{task_id}/approve", json={})
     assert again_resp.status_code == 409
 
-    # Draft persisted in DB as approved
     draft_id = approved["pending_draft"]["draft_id"]
-    assert fake_db["email_drafts"].docs[draft_id]["status"] == "approved"
+    assert fake_db.stores["email_drafts"][draft_id]["status"] == "approved"
 
 
 def test_reject_email_draft_discards_draft(monkeypatch):
@@ -212,7 +203,7 @@ def test_reject_email_draft_discards_draft(monkeypatch):
     assert rejected["tool_calls"][0]["status"] == "rejected"
     assert "discarded" in rejected["result"].lower()
     assert "Tone needs editing" in rejected["result"]
-    assert fake_db["email_drafts"].docs[draft_id]["status"] == "rejected"
+    assert fake_db.stores["email_drafts"][draft_id]["status"] == "rejected"
 
 
 def test_ollama_down_returns_clean_error(monkeypatch):
@@ -247,11 +238,52 @@ def test_list_tasks_and_health(monkeypatch):
     assert tasks_resp.status_code == 200
     assert len(tasks_resp.json()) == 1
 
-    # Mock health dependencies so test is fast & offline-safe
     import app.main as main_mod
-    monkeypatch.setattr(main_mod, "ping_mongo", lambda: (True, None))
+    monkeypatch.setattr(main_mod, "ping_supabase", lambda: (True, None))
     monkeypatch.setattr(main_mod, "check_ollama_health", lambda: (True, True, True, {"installed_models": ["qwen2.5:3b"]}))
 
     health_resp = client.get("/health")
     assert health_resp.status_code == 200
     assert health_resp.json()["status"] == "ok"
+    assert health_resp.json()["database"] == "ok"
+
+
+def test_checkpoint_missing_returns_clear_409_message(monkeypatch):
+    client, fake_db = _make_client([], monkeypatch)
+    fake_db.stores["tasks"]["task_stale"] = {
+        "task_id": "task_stale",
+        "session_id": "sess_stale",
+        "prompt": "Draft email",
+        "status": "awaiting_approval",
+        "pending_draft": {
+            "draft_id": "draft_stale",
+            "task_id": "task_stale",
+            "recipients": ["aarav.demo@example.com"],
+            "subject": "Hi",
+            "body": "Body text long enough.",
+            "status": "pending_approval",
+            "note": None,
+            "created_at": "2026-12-26T00:00:00+00:00",
+            "updated_at": "2026-12-26T00:00:00+00:00",
+        },
+        "created_at": "2026-12-26T00:00:00+00:00",
+        "updated_at": "2026-12-26T00:00:00+00:00",
+    }
+    resp = client.post("/tasks/task_stale/approve", json={"note": "Try approve"})
+    assert resp.status_code == 409
+    assert "server restart" in resp.json()["detail"].lower()
+
+
+def test_database_error_returns_clean_503(monkeypatch):
+    from app.db import DatabaseError
+
+    class BrokenRunner:
+        def list_tasks(self, limit=30):
+            raise DatabaseError("SUPABASE_SECRET_KEY is not configured in .env.")
+
+    app = create_app(runner_override=BrokenRunner())
+    client = TestClient(app)
+    resp = client.get("/tasks")
+    assert resp.status_code == 503
+    assert "SUPABASE_SECRET_KEY" in resp.json()["detail"]
+    assert "Traceback" not in resp.text
