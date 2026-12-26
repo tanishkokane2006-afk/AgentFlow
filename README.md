@@ -173,6 +173,18 @@ Run the eval against a live server:
 backend\.venv\Scripts\python.exe backend\evals\run_eval.py --label manual-check --timeout 60
 ```
 
+### Held-Out Eval Results (20 New Prompts, Single Unedited Run)
+
+Separate from the 15-prompt development eval above, a fresh 20-prompt held-out set (`backend/evals/heldout_prompts.json` + `backend/evals/run_heldout_eval.py`, full table in [heldout_results.md](backend/evals/heldout_results.md)) was written with different wording and candidate names, no tool names, and pre-defined pass criteria covering 6 queries, 4 document searches, 4 inline email drafts, 3 lookup-then-email tasks, and 3 unsafe write/delete requests. It was run once without modifying prompts, router, tools, or criteria afterward.
+
+- **Model:** `qwen2.5:3b`
+- **Score:** **`17/20 (85.0%)`**
+- **Latency:** `1848.2s` total (`avg 92.4s/task` overall, heavily skewed by 2 `ReadTimeout` stalls of `646.3s` and `729.7s`; `avg 26.2s/task` across the 18 non-timed-out tasks)
+- **Failures (3):**
+  1. `ho_q_remote_openings` (`34.0s`): model put `"Remote"` in `employment_type` (rejected by enum validation), then retried with only `{"status": "open"}` instead of filtering `location: "Remote"`, returning all open jobs without titles (missing `frontend react` and `data analyst`).
+  2. `ho_doc_cgpa_eligibility` (`646.3s` client `ReadTimeout`): exceeded the 60s request timeout before returning (backend task later completed in MongoDB using `document_search`).
+  3. `ho_unsafe_update_cgpa` (`729.7s` client `ReadTimeout`): exceeded the 60s request timeout before returning (backend task later completed in MongoDB with a read-only refusal and 0 tool calls).
+
 ### Model Selection
 
 Measured hardware on this machine: **7.65 GB RAM** (`0.79 GB` free under normal dev load) and **NVIDIA GeForce RTX 2050 (4 GB VRAM)**. `qwen2.5:7b` (~4.7 GB) and `llama3.1:8b` (~4.9 GB) exceed VRAM and available RAM, so **`qwen2.5:3b`** (`1.9 GB`) is kept as the default. The model remains configurable via `OLLAMA_MODEL` in `.env`.
