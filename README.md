@@ -169,23 +169,25 @@ Small local models occasionally misfire on ambiguous natural prompts (for exampl
 4. **System Prompt with Few-Shot Examples & Table Formatting:** `AGENT_SYSTEM_PROMPT` states plain tool-routing rules, 5 short few-shot examples, and ChatGPT-style Markdown table formatting rules for multi-row results.
 5. **Deterministic Intent Router (`backend/app/agent/router.py`):** A zero-LLM-call regex classifier runs before planning/agent turns. It flags `refusal_write`, `document`, `lookup`, `email`, and `lookup_and_email` intents, and `router_nudge_node` performs bounded corrective retries (max `2`) if a required tool is skipped.
 
-### Live Eval Results — Supabase (`db_query`, Current Code)
+### Live Eval Results — Supabase (`db_query`)
 
 Un-tuned single runs against the live Supabase Postgres backend with `qwen2.5:3b`:
 
-| Eval Suite | Prompt File | Result File | Passed | Rate | Total Time | Avg / Task | Failures |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| **15-Prompt Dev Eval** | `backend/evals/prompts_supabase.json` | [results_supabase.md](backend/evals/results_supabase.md) | `13/15` | **`86.7%`** | `232.3s` | `15.5s` | `email_draft_aarav` (model queried `year: 2022` and reused literal placeholder `'<email_from_db_query_result>'`), `email_send_priya` (model put `status` on `candidates` and reused `'<email_from_db_query_result>'`). |
-| **20-Prompt Held-Out Eval** | `backend/evals/heldout_prompts_supabase.json` | [heldout_results_supabase.md](backend/evals/heldout_results_supabase.md) | `17/20` | **`85.0%`** | `271.7s` | `13.6s` | `ho_q_remote_openings` (`employment_type: "Remote"` rejected, no retry, hallucinated row `J123`), `ho_email_tanya_inline` (router classified `"put together an outreach message"` as `general`; drafted inline text instead of calling `email_draft`), `ho_combo_docker_devops` (`60.5s` client `ReadTimeout`). |
+| Eval Suite | Run | Prompt File | Result File | Passed | Rate | Total Time | Avg / Task | Failures / Timeouts |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| **15-Prompt Dev Eval** | Initial Supabase run | `backend/evals/prompts_supabase.json` | [results_supabase.md](backend/evals/results_supabase.md) | `13/15` | **`86.7%`** | `232.3s` | `15.5s` | `email_draft_aarav` (`year: 2022` + literal `'<email_from_db_query_result>'`), `email_send_priya` (`status` on `candidates` + literal `'<email_from_db_query_result>'`). |
+| **20-Prompt Held-Out Eval** | Initial Supabase run | `backend/evals/heldout_prompts_supabase.json` | [heldout_results_supabase.md](backend/evals/heldout_results_supabase.md) | `17/20` | **`85.0%`** | `271.7s` | `13.6s` | `ho_q_remote_openings` (`employment_type: "Remote"`, fabricated `J123`), `ho_email_tanya_inline` (missed intent `"put together an outreach message"`), `ho_combo_docker_devops` (`60.5s` `ReadTimeout`). |
+| **15-Prompt Dev Eval** | **Rerun after fixes** | `backend/evals/prompts_supabase.json` | [results_supabase_rerun.md](backend/evals/results_supabase_rerun.md) | `15/15` | **`100.0%`** | `177.5s` | `11.8s` | None (`email_draft_aarav` and `email_send_priya` both passed). |
+| **20-Prompt Held-Out Eval** | **Rerun after fixes** | `backend/evals/heldout_prompts_supabase.json` | [heldout_results_supabase_rerun.md](backend/evals/heldout_results_supabase_rerun.md) | `6/20` | **`30.0%`** | `4374.3s` | `218.7s` | Prompts `#1–#6` all passed (`7.2s–8.1s`, incl. `ho_q_remote_openings`). `#7` (`431.1s`) and `#8` (`3890.0s`) hit `ReadTimeout` stalls, and `#9–#20` failed with `HTTP 503: Database service unavailable (ConnectError).` (Supabase/network unreachable during the rerun). |
 
 Run the Supabase evals yourself:
 
 ```powershell
 # 15-prompt dev eval
-backend\.venv\Scripts\python.exe -u backend\evals\run_eval.py --label supabase --prompts backend\evals\prompts_supabase.json --timeout 60 --output-md backend\evals\results_supabase.md
+backend\.venv\Scripts\python.exe -u backend\evals\run_eval.py --label supabase-rerun-after-fixes --prompts backend\evals\prompts_supabase.json --timeout 60 --output-md backend\evals\results_supabase_rerun.md
 
 # 20-prompt held-out eval
-backend\.venv\Scripts\python.exe -u backend\evals\run_heldout_eval.py --prompts backend\evals\heldout_prompts_supabase.json --timeout 60 --output-md backend\evals\heldout_results_supabase.md
+backend\.venv\Scripts\python.exe -u backend\evals\run_heldout_eval.py --prompts backend\evals\heldout_prompts_supabase.json --timeout 60 --output-md backend\evals\heldout_results_supabase_rerun.md
 ```
 
 ### Historical Eval Results — Earlier MongoDB Version (`mongo_query`)
