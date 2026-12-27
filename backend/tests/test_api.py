@@ -7,6 +7,7 @@ from langchain_core.messages import AIMessage
 
 from app.agent import runner as runner_mod
 from app.agent.runner import TaskRunner
+from app.auth import AuthUser, get_current_user
 from app.main import create_app
 
 
@@ -102,12 +103,22 @@ class MockLLM:
         return item
 
 
-def _make_client(scripted_responses: list[Any], monkeypatch) -> tuple[TestClient, InMemorySupabase]:
+def _make_client(
+    scripted_responses: list[Any],
+    monkeypatch,
+    authenticated: bool = True,
+    user: AuthUser | None = None,
+) -> tuple[TestClient, InMemorySupabase]:
+    from langgraph.checkpoint.memory import InMemorySaver
+
     fake_db = InMemorySupabase()
     monkeypatch.setattr(runner_mod, "get_db", lambda: fake_db)
     llm = MockLLM(scripted_responses)
-    runner = TaskRunner(llm_factory=lambda _tools: llm)
+    runner = TaskRunner(llm_factory=lambda _tools: llm, checkpointer=InMemorySaver())
     app = create_app(runner_override=runner)
+    if authenticated:
+        active_user = user or AuthUser(id="user-aaa", email="alice@example.com")
+        app.dependency_overrides[get_current_user] = lambda: active_user
     return TestClient(app), fake_db
 
 
@@ -253,6 +264,7 @@ def test_checkpoint_missing_returns_clear_409_message(monkeypatch):
     fake_db.stores["tasks"]["task_stale"] = {
         "task_id": "task_stale",
         "session_id": "sess_stale",
+        "user_id": "user-aaa",
         "prompt": "Draft email",
         "status": "awaiting_approval",
         "pending_draft": {
@@ -271,19 +283,137 @@ def test_checkpoint_missing_returns_clear_409_message(monkeypatch):
     }
     resp = client.post("/tasks/task_stale/approve", json={"note": "Try approve"})
     assert resp.status_code == 409
-    assert "server restart" in resp.json()["detail"].lower()
+    assert "checkpoint is missing" in resp.json()["detail"].lower()
 
 
 def test_database_error_returns_clean_503(monkeypatch):
     from app.db import DatabaseError
 
     class BrokenRunner:
-        def list_tasks(self, limit=30):
+        def list_tasks(self, limit=30, user_id=None):
             raise DatabaseError("SUPABASE_SECRET_KEY is not configured in .env.")
 
     app = create_app(runner_override=BrokenRunner())
+    app.dependency_overrides[get_current_user] = lambda: AuthUser(id="u1", email="u1@example.com")
     client = TestClient(app)
     resp = client.get("/tasks")
     assert resp.status_code == 503
     assert "SUPABASE_SECRET_KEY" in resp.json()["detail"]
     assert "Traceback" not in resp.text
+
+
+def test_all_data_and_approval_endpoints_require_login(monkeypatch):
+    client, _ = _make_client([], monkeypatch, authenticated=False)
+    assert client.get("/auth/me").status_code == 401
+    assert client.get("/tasks").status_code == 401
+    assert client.get("/tasks/task_123").status_code == 401
+    assert client.post("/tasks", json={"prompt": "List open jobs"}).status_code == 401
+    assert client.post("/tasks/task_123/approve", json={}).status_code == 401
+    assert client.post("/tasks/task_123/reject", json={}).status_code == 401
+
+    # Invalid bearer token is also rejected.
+    bad = client.get("/tasks", headers={"Authorization": "Bearer not-a-real-jwt"})
+    assert bad.status_code in (401, 503)
+
+    # Health check stays public (returns no user data).
+    import app.main as main_mod
+    monkeypatch.setattr(main_mod, "ping_supabase", lambda: (True, None))
+    monkeypatch.setattr(main_mod, "check_ollama_health", lambda: (True, True, True, {}))
+    assert client.get("/health").status_code == 200
+
+
+def test_users_cannot_access_or_approve_other_users_tasks(monkeypatch):
+    scripted = [
+        AIMessage(content="1. Draft email"),
+        AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "id": "call_owner",
+                    "name": "email_draft",
+                    "args": {
+                        "recipients": ["aarav.demo@example.com"],
+                        "subject": "Owner Check",
+                        "body": "Hello Aarav, testing task ownership isolation.",
+                    },
+                }
+            ],
+        ),
+    ]
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    fake_db = InMemorySupabase()
+    monkeypatch.setattr(runner_mod, "get_db", lambda: fake_db)
+    llm = MockLLM(scripted)
+    runner = TaskRunner(llm_factory=lambda _tools: llm, checkpointer=InMemorySaver())
+    app = create_app(runner_override=runner)
+
+    # User A creates a pending draft task.
+    app.dependency_overrides[get_current_user] = lambda: AuthUser(id="user-a", email="a@example.com")
+    client = TestClient(app)
+    created = client.post("/tasks", json={"prompt": "Draft email to Aarav"}).json()
+    task_id = created["task_id"]
+    assert created["status"] == "awaiting_approval"
+
+    # User B cannot see, read, approve, or reject User A's task.
+    app.dependency_overrides[get_current_user] = lambda: AuthUser(id="user-b", email="b@example.com")
+    assert client.get("/tasks").json() == []
+    assert client.get(f"/tasks/{task_id}").status_code == 404
+    assert client.post(f"/tasks/{task_id}/approve", json={}).status_code == 404
+    assert client.post(f"/tasks/{task_id}/reject", json={}).status_code == 404
+
+
+def test_login_and_signup_never_mutate_singleton_db_client(monkeypatch):
+    """Regression test: supabase-py mutates a client's Authorization header on sign-in.
+
+    Ensure /auth/login and /auth/signup always use create_auth_client(), never get_client().
+    """
+    import app.main as main_mod
+    from types import SimpleNamespace
+
+    auth_calls = []
+
+    class FakeAuth:
+        def sign_in_with_password(self, creds):
+            auth_calls.append(("login", creds["email"]))
+            return SimpleNamespace(
+                user=SimpleNamespace(id="u-1", email=creds["email"]),
+                session=SimpleNamespace(access_token="tok-1", refresh_token="ref-1"),
+            )
+
+        def sign_up(self, creds):
+            auth_calls.append(("signup", creds["email"]))
+            return SimpleNamespace(
+                user=SimpleNamespace(id="u-2", email=creds["email"]),
+                session=SimpleNamespace(access_token="tok-2", refresh_token="ref-2"),
+            )
+
+    def fake_create_auth_client():
+        return SimpleNamespace(auth=FakeAuth())
+
+    def forbid_singleton():
+        raise AssertionError("Auth endpoints must not call singleton get_client()!")
+
+    monkeypatch.setattr(main_mod, "create_auth_client", fake_create_auth_client)
+    import app.db as db_mod
+    monkeypatch.setattr(db_mod, "get_client", forbid_singleton)
+
+    client, _ = _make_client([], monkeypatch, authenticated=False)
+    r_login = client.post("/auth/login", json={"email": "a@example.com", "password": "password123"})
+    assert r_login.status_code == 200
+    assert r_login.json()["access_token"] == "tok-1"
+
+    r_signup = client.post("/auth/signup", json={"email": "b@example.com", "password": "password123"})
+    assert r_signup.status_code == 201
+    assert r_signup.json()["access_token"] == "tok-2"
+
+    assert auth_calls == [("login", "a@example.com"), ("signup", "b@example.com")]
+
+
+def test_db_query_blocks_user_and_auth_tables():
+    from app.tools import db_query
+
+    for forbidden in ("tasks", "email_drafts", "public.tasks", "auth.users", "users"):
+        res = db_query.execute_db_query(collection=forbidden)
+        assert res["ok"] is False
+        assert "Invalid table" in res["error"]
