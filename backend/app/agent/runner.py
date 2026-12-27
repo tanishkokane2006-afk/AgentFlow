@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 import uuid
+from pathlib import Path
 from typing import Any, Callable
 
 import httpx
 from langchain_core.messages import HumanMessage, SystemMessage
-from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 from postgrest.exceptions import APIError
 
@@ -18,25 +21,44 @@ logger = logging.getLogger(__name__)
 
 
 class TaskRunner:
-    """Orchestrates task lifecycle, session memory, LangGraph interrupts, and Supabase persistence."""
+    """Orchestrates task lifecycle, session memory, saved LangGraph checkpoints, and Supabase persistence."""
 
-    def __init__(self, llm_factory: Callable[[list | None], Any] | None = None) -> None:
-        self.checkpointer = InMemorySaver()
+    def __init__(
+        self,
+        llm_factory: Callable[[list | None], Any] | None = None,
+        checkpoint_db_path: Path | str | None = None,
+        checkpointer: BaseCheckpointSaver | None = None,
+    ) -> None:
+        self._sqlite_conn: sqlite3.Connection | None = None
+        if checkpointer is not None:
+            self.checkpointer = checkpointer
+        else:
+            db_path = Path(checkpoint_db_path) if checkpoint_db_path is not None else settings.checkpoint_db_path
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._sqlite_conn = sqlite3.connect(str(db_path), check_same_thread=False)
+            saver = SqliteSaver(self._sqlite_conn)
+            saver.setup()
+            self.checkpointer = saver
         self.graph = build_agent_graph(checkpointer=self.checkpointer, llm_factory=llm_factory)
 
-    def _build_session_memory_context(self, session_id: str) -> str:
+    def close(self) -> None:
+        if self._sqlite_conn is not None:
+            self._sqlite_conn.close()
+            self._sqlite_conn = None
+
+    def _build_session_memory_context(self, session_id: str, user_id: str | None = None) -> str:
         """Load recent tasks in the same session from Supabase as lightweight conversation memory."""
         try:
             db = get_db()
-            resp = (
+            q = (
                 db.table("tasks")
                 .select("prompt,status,result,created_at")
                 .eq("session_id", session_id)
                 .in_("status", ["completed", "rejected"])
-                .order("created_at", desc=True)
-                .limit(3)
-                .execute()
             )
+            if user_id:
+                q = q.eq("user_id", user_id)
+            resp = q.order("created_at", desc=True).limit(3).execute()
             recent = list(resp.data or [])
             if not recent:
                 return ""
@@ -83,6 +105,7 @@ class TaskRunner:
         doc = {
             "task_id": base["task_id"],
             "session_id": base["session_id"],
+            "user_id": base.get("user_id"),
             "prompt": base["prompt"],
             "status": status,
             "plan": output_state.get("plan") or [],
@@ -98,7 +121,12 @@ class TaskRunner:
         }
         return doc
 
-    def start_task(self, prompt: str, session_id: str | None = None) -> dict[str, Any]:
+    def start_task(
+        self,
+        prompt: str,
+        session_id: str | None = None,
+        user_id: str | None = None,
+    ) -> dict[str, Any]:
         task_id = f"task_{uuid.uuid4().hex[:12]}"
         sess_id = session_id or f"sess_{uuid.uuid4().hex[:10]}"
         now = utc_now_iso()
@@ -106,6 +134,7 @@ class TaskRunner:
         base = {
             "task_id": task_id,
             "session_id": sess_id,
+            "user_id": user_id,
             "prompt": prompt,
             "status": "running",
             "plan": [],
@@ -121,7 +150,7 @@ class TaskRunner:
         }
         self._persist_task(base)
 
-        memory_context = self._build_session_memory_context(sess_id)
+        memory_context = self._build_session_memory_context(sess_id, user_id=user_id)
         system_content = AGENT_SYSTEM_PROMPT
         if memory_context:
             system_content = f"{AGENT_SYSTEM_PROMPT}\n\n{memory_context}"
@@ -170,16 +199,22 @@ class TaskRunner:
             self._persist_task(base)
             return base
 
-    def get_task(self, task_id: str) -> dict[str, Any] | None:
+    def get_task(self, task_id: str, user_id: str | None = None) -> dict[str, Any] | None:
         db = get_db()
-        resp = db.table("tasks").select("*").eq("task_id", task_id).limit(1).execute()
+        q = db.table("tasks").select("*").eq("task_id", task_id)
+        if user_id:
+            q = q.eq("user_id", user_id)
+        resp = q.limit(1).execute()
         rows = resp.data or []
         return serialize_doc(rows[0]) if rows else None
 
-    def list_tasks(self, limit: int = 30) -> list[dict[str, Any]]:
+    def list_tasks(self, limit: int = 30, user_id: str | None = None) -> list[dict[str, Any]]:
         db = get_db()
         capped = max(1, min(limit, 100))
-        resp = db.table("tasks").select("*").order("created_at", desc=True).limit(capped).execute()
+        q = db.table("tasks").select("*")
+        if user_id:
+            q = q.eq("user_id", user_id)
+        resp = q.order("created_at", desc=True).limit(capped).execute()
         return [serialize_doc(d) for d in (resp.data or [])]
 
     def resolve_approval(
@@ -187,9 +222,10 @@ class TaskRunner:
         task_id: str,
         decision: str,
         note: str | None = None,
+        user_id: str | None = None,
     ) -> tuple[str, dict[str, Any] | None]:
-        """Resume an interrupted task with 'approved' or 'rejected'."""
-        existing = self.get_task(task_id)
+        """Resume a persisted interrupted task with 'approved' or 'rejected'."""
+        existing = self.get_task(task_id, user_id=user_id)
         if not existing:
             return "not_found", None
         if existing.get("status") != "awaiting_approval" or not existing.get("pending_draft"):

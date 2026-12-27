@@ -7,6 +7,7 @@ import uuid
 from typing import Any, Callable
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
@@ -17,11 +18,12 @@ from app.agent.router import classify_intent
 from app.agent.state import AgentState
 from app.config import settings
 from app.db import utc_now_iso
+from app.tools.db_query import db_query_tool, get_schema_feedback
 from app.tools.document_search import document_search_tool
 from app.tools.email_draft import email_draft_tool
-from app.tools.db_query import db_query_tool, get_schema_feedback
+from app.tools.rest_api import rest_api_call_tool
 
-ALL_TOOLS = [db_query_tool, document_search_tool, email_draft_tool]
+ALL_TOOLS = [db_query_tool, document_search_tool, email_draft_tool, rest_api_call_tool]
 TOOLS_BY_NAME = {t.name: t for t in ALL_TOOLS}
 
 MAX_ROUTER_RETRIES = 2
@@ -32,13 +34,14 @@ PLAN_SYSTEM_PROMPT = """You are a concise business workflow planner.
 Given a user request, write 2 to 4 short numbered steps to accomplish it.
 Return plain numbered text lines only (1. ... 2. ...). Do not return JSON."""
 
-AGENT_SYSTEM_PROMPT = """You are AgentFlow, a read-only business workflow assistant with three tools:
+AGENT_SYSTEM_PROMPT = """You are AgentFlow, a read-only business workflow assistant with four tools:
 1. db_query: read-only query on Supabase Postgres tables 'candidates' or 'job_postings'.
    - candidates fields: name, email, skills (list -> use $in), cgpa (number), branch (CSE, IT, AI&DS, ECE, ME), year (int), experience_months (int).
    - job_postings fields: code, title, department, location, employment_type ('Full-time' or 'Internship'), status ('open' or 'closed'), skills_required (list -> use $in), min_cgpa (number).
    - Allowed operators: $gt, $gte, $lt, $lte, $eq, $ne, $in, $nin, $regex, $options. Put multiple conditions as separate keys in filters (do NOT use top-level $and).
 2. document_search: semantic search over hiring policies, interview rounds/guidelines, outreach policy, remote/internship/PPO FAQ, and privacy FAQ.
 3. email_draft: create an email DRAFT only (never sends emails). Human approval happens automatically after you call email_draft.
+4. rest_api_call: read-only HTTP GET to explicitly allowlisted REST URLs (REST_API_ALLOWLIST) with timeout and size limits.
 
 Tool-use rules:
 - If the user asks to write, draft, compose, send, reach out by email, or email someone, call email_draft. Use db_query only to look up data.
@@ -144,6 +147,11 @@ def _format_tool_error(tool_name: str, exc: Exception) -> str:
             return (
                 f"Invalid arguments for document_search ({summary}). "
                 "Required: query (string, min 2 chars); optional: top_k (integer 1-5)."
+            )
+        if tool_name == "rest_api_call":
+            return (
+                f"Invalid arguments for rest_api_call ({summary}). "
+                "Required: url (allowlisted http/https URL); method must be 'GET'."
             )
         return f"Invalid arguments for {tool_name} ({summary})."
     if isinstance(exc, ValueError):
@@ -257,7 +265,7 @@ def _invalid_email_draft_count(state: AgentState) -> int:
 
 
 def build_agent_graph(
-    checkpointer: InMemorySaver | None = None,
+    checkpointer: BaseCheckpointSaver | None = None,
     llm_factory: Callable[[list | None], Any] | None = None,
 ):
     """Build and compile the stateful LangGraph workflow.

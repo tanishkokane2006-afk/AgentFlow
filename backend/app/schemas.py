@@ -73,9 +73,35 @@ class EmailDraft(BaseModel):
     updated_at: str
 
 
+class AuthCredentialsRequest(BaseModel):
+    email: str = Field(..., min_length=5, max_length=254)
+    password: str = Field(..., min_length=6, max_length=256)
+
+    @field_validator("email")
+    @classmethod
+    def clean_email(cls, v: str) -> str:
+        cleaned = v.strip().lower()
+        if "@" not in cleaned or "." not in cleaned.split("@")[-1]:
+            raise ValueError("Please provide a valid email address.")
+        return cleaned
+
+
+class AuthUserResponse(BaseModel):
+    id: str
+    email: str
+
+
+class AuthTokenResponse(BaseModel):
+    access_token: str | None = None
+    refresh_token: str | None = None
+    user: AuthUserResponse | None = None
+    message: str | None = None
+
+
 class TaskResponse(BaseModel):
     task_id: str
     session_id: str
+    user_id: str | None = None
     prompt: str
     status: TaskStatus
     plan: list[str] = Field(default_factory=list)

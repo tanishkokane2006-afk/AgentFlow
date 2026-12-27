@@ -18,6 +18,16 @@ def _get_int(name: str, default: int) -> int:
         return default
 
 
+def _get_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
 def _get_list(name: str, default: list[str]) -> list[str]:
     raw = os.getenv(name)
     if not raw or not raw.strip():
@@ -35,6 +45,9 @@ class Settings:
     ollama_timeout_seconds: int
     agent_max_steps: int
     vector_store_path: Path
+    checkpoint_db_path: Path
+    rest_api_allowlist: list[str]
+    rest_api_timeout_seconds: float
     api_host: str
     api_port: int
     cors_origins: list[str]
@@ -46,6 +59,12 @@ def get_settings() -> Settings:
     vs_path = Path(vs_raw) if vs_raw else default_vs
     if not vs_path.is_absolute():
         vs_path = PROJECT_ROOT / vs_path
+
+    default_ckpt = PROJECT_ROOT / "backend" / "data" / "checkpoints.sqlite"
+    ckpt_raw = os.getenv("CHECKPOINT_DB_PATH", "").strip()
+    ckpt_path = Path(ckpt_raw) if ckpt_raw else default_ckpt
+    if not ckpt_path.is_absolute():
+        ckpt_path = PROJECT_ROOT / ckpt_path
 
     # Support either explicit OLLAMA_BASE_URL or standard OLLAMA_HOST fallback
     ollama_url = os.getenv("OLLAMA_BASE_URL", "").strip()
@@ -75,6 +94,12 @@ def get_settings() -> Settings:
         ollama_timeout_seconds=_get_int("OLLAMA_TIMEOUT_SECONDS", 60),
         agent_max_steps=_get_int("AGENT_MAX_STEPS", 8),
         vector_store_path=vs_path,
+        checkpoint_db_path=ckpt_path,
+        rest_api_allowlist=_get_list(
+            "REST_API_ALLOWLIST",
+            ["http://127.0.0.1:8000/health"],
+        ),
+        rest_api_timeout_seconds=min(max(_get_float("REST_API_TIMEOUT_SECONDS", 5.0), 1.0), 15.0),
         api_host=os.getenv("API_HOST", "").strip() or "127.0.0.1",
         api_port=_get_int("API_PORT", 8000),
         cors_origins=_get_list(
