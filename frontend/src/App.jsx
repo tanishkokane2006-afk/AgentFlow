@@ -1,11 +1,17 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   approveTask,
+  clearStoredToken,
   createTask,
   getHealth,
+  getMe,
+  getStoredToken,
   getTask,
   listTasks,
+  loginUser,
   rejectTask,
+  setStoredToken,
+  signupUser,
 } from "./api.js";
 import {
   IconCheck,
@@ -479,6 +485,14 @@ function DraftPreview({ draft, onCopied }) {
 
 export default function App() {
   const [theme, setTheme] = useState(getInitialTheme);
+  const [authReady, setAuthReady] = useState(false);
+  const [user, setUser] = useState(null);
+  const [authMode, setAuthMode] = useState("login");
+  const [authEmail, setAuthEmail] = useState("");
+  const [authPassword, setAuthPassword] = useState("");
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState("");
+  const [authNotice, setAuthNotice] = useState("");
   const [health, setHealth] = useState(null);
   const [healthLoading, setHealthLoading] = useState(false);
   const [statusOpen, setStatusOpen] = useState(false);
@@ -556,7 +570,14 @@ export default function App() {
       const list = await listTasks(50);
       setTasks(list);
     } catch (err) {
-      setErrorBanner(err.message);
+      if (err.status === 401) {
+        clearStoredToken();
+        setUser(null);
+        setTasks([]);
+        setSelectedTask(null);
+      } else {
+        setErrorBanner(err.message);
+      }
     } finally {
       setTasksLoading(false);
     }
@@ -564,8 +585,56 @@ export default function App() {
 
   useEffect(() => {
     refreshHealth();
-    refreshTasks();
+    const token = getStoredToken();
+    if (!token) {
+      setAuthReady(true);
+      return;
+    }
+    getMe()
+      .then((me) => {
+        setUser(me);
+        return refreshTasks();
+      })
+      .catch(() => {
+        clearStoredToken();
+        setUser(null);
+      })
+      .finally(() => setAuthReady(true));
   }, []);
+
+  async function handleAuthSubmit(e) {
+    e.preventDefault();
+    setAuthError("");
+    setAuthNotice("");
+    setAuthBusy(true);
+    try {
+      const fn = authMode === "login" ? loginUser : signupUser;
+      const res = await fn(authEmail.trim(), authPassword);
+      if (res.access_token && res.user) {
+        setStoredToken(res.access_token);
+        setUser(res.user);
+        setAuthPassword("");
+        setSelectedTask(null);
+        await refreshTasks();
+      } else {
+        setAuthNotice(res.message || "Check your email to confirm your account, then sign in.");
+        setAuthMode("login");
+      }
+    } catch (err) {
+      setAuthError(err.message);
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  function handleLogout() {
+    clearStoredToken();
+    setUser(null);
+    setTasks([]);
+    setSelectedTask(null);
+    setStatusOpen(false);
+    setDrawerOpen(false);
+  }
 
   function resetToolExpansion(task) {
     const next = {};
@@ -597,7 +666,11 @@ export default function App() {
       setSelectedTask(full);
       resetToolExpansion(full);
     } catch (err) {
-      setErrorBanner(err.message);
+      if (err.status === 401) {
+        handleLogout();
+      } else {
+        setErrorBanner(err.message);
+      }
     }
   }
 
@@ -631,7 +704,11 @@ export default function App() {
             : "Done"
       );
     } catch (err) {
-      setErrorBanner(err.message);
+      if (err.status === 401) {
+        handleLogout();
+      } else {
+        setErrorBanner(err.message);
+      }
     } finally {
       setSubmitting(false);
     }
@@ -656,7 +733,11 @@ export default function App() {
       await refreshTasks();
       showToast(decision === "approve" ? "Draft approved (not sent)" : "Draft discarded");
     } catch (err) {
-      setErrorBanner(err.message);
+      if (err.status === 401) {
+        handleLogout();
+      } else {
+        setErrorBanner(err.message);
+      }
     } finally {
       setDeciding(false);
     }
@@ -692,6 +773,104 @@ export default function App() {
 
   const stepCount = selectedTask?.steps?.length || 0;
   const toolCount = selectedTask?.tool_calls?.length || 0;
+
+  if (!authReady) {
+    return (
+      <div className="auth-screen">
+        <div className="spinner" />
+      </div>
+    );
+  }
+
+  if (!user) {
+    return (
+      <div className="auth-screen">
+        <div className="card auth-card">
+          <div className="auth-brand">
+            <span className="logo-mark" aria-hidden="true">
+              <IconSparkles width={18} height={18} />
+            </span>
+            <div>
+              <h1>AgentFlow</h1>
+              <p className="muted tiny">Sign in to access tasks and approve email drafts.</p>
+            </div>
+          </div>
+
+          <div className="view-tabs auth-tabs" role="tablist">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={authMode === "login"}
+              className={`tab-btn ${authMode === "login" ? "active" : ""}`}
+              onClick={() => {
+                setAuthMode("login");
+                setAuthError("");
+                setAuthNotice("");
+              }}
+            >
+              Sign in
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={authMode === "signup"}
+              className={`tab-btn ${authMode === "signup" ? "active" : ""}`}
+              onClick={() => {
+                setAuthMode("signup");
+                setAuthError("");
+                setAuthNotice("");
+              }}
+            >
+              Create account
+            </button>
+          </div>
+
+          {authError && <div className="auth-alert error">{authError}</div>}
+          {authNotice && <div className="auth-alert info">{authNotice}</div>}
+
+          <form onSubmit={handleAuthSubmit} className="auth-form">
+            <label className="auth-field">
+              <span>Email</span>
+              <input
+                type="email"
+                className="auth-input"
+                value={authEmail}
+                onChange={(e) => setAuthEmail(e.target.value)}
+                placeholder="you@example.com"
+                required
+                autoComplete="email"
+              />
+            </label>
+            <label className="auth-field">
+              <span>Password</span>
+              <input
+                type="password"
+                className="auth-input"
+                value={authPassword}
+                onChange={(e) => setAuthPassword(e.target.value)}
+                placeholder="At least 6 characters"
+                minLength={6}
+                required
+                autoComplete={authMode === "login" ? "current-password" : "new-password"}
+              />
+            </label>
+            <button type="submit" className="btn btn-primary auth-submit" disabled={authBusy}>
+              {authBusy ? "Please wait..." : authMode === "login" ? "Sign in" : "Create account"}
+            </button>
+          </form>
+
+          <button
+            type="button"
+            className="btn-action-subtle auth-theme-btn"
+            onClick={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
+          >
+            {theme === "dark" ? <IconSun width={14} height={14} /> : <IconMoon width={14} height={14} />}
+            <span>{theme === "dark" ? "Light mode" : "Dark mode"}</span>
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="app-shell">
@@ -761,6 +940,13 @@ export default function App() {
                     <code className="mono tiny">{health.ollama_model}</code>
                   </div>
                 )}
+                <div className="popover-divider" />
+                <div className="popover-row">
+                  <span className="muted tiny break-any">{user.email}</span>
+                  <button type="button" className="btn btn-ghost btn-xs" onClick={handleLogout}>
+                    Sign out
+                  </button>
+                </div>
               </div>
             )}
           </div>
