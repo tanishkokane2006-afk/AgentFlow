@@ -7,7 +7,7 @@ AgentFlow is a local-LLM agentic AI workflow assistant backed by **Supabase Post
 ## Stack
 
 - **Backend:** Python 3.11+ (tested on Python 3.14.2), FastAPI, Pydantic, `supabase` (`2.34.3`)
-- **Agent Orchestration:** LangGraph (`StateGraph`, `interrupt`, `Command(resume=...)`, `InMemorySaver`) + `langchain-ollama`
+- **Agent Orchestration:** LangGraph (`StateGraph`, `interrupt`, `Command(resume=...)`, persistent `SqliteSaver` in `backend/data/checkpoints.sqlite`) + `langchain-ollama`
 - **Local Models (Ollama):**
   - Chat / Tool Calling: `qwen2.5:3b` (chosen to fit in 4 GB VRAM / 7.65 GB RAM; supports native tool calling)
   - Embeddings: `nomic-embed-text`
@@ -44,11 +44,12 @@ flowchart TD
     Runner --> Supa
 ```
 
-## Exact Tools (Three Total)
+## Exact Tools (Four Total)
 
 1. **`db_query`**: Safe, read-only queries over Supabase Postgres tables `candidates` and `job_postings` only, translated to parameterized PostgREST SDK calls. Enforces allowlisted tables, columns, enums (`status`: `'open'`/`'closed'`, `employment_type`: `'Full-time'`/`'Internship'`, `branch`: `CSE`/`IT`/`AI&DS`/`ECE`/`ME`), allowlisted operators (`$gt`, `$gte`, `$lt`, `$lte`, `$eq`, `$ne`, `$in`, `$nin`, `$regex`, `$options`), regex safety checks, actionable error feedback, and a hard cap of `25` rows per query.
 2. **`document_search`**: Semantic search over 5 seeded policy/FAQ documents using Ollama `nomic-embed-text` embeddings and a local JSON vector store (`backend/data/vector_store.json`) ranked by cosine similarity (max `top_k = 5`).
-3. **`email_draft`**: Validates recipients, subject, and body, and creates an email **draft only**. No mail-sending library is used anywhere in the codebase. Every draft pauses at the LangGraph `approval_gate` until a human approves or rejects it.
+3. **`email_draft`**: Validates recipients, subject, and body (rejecting placeholder addresses like `<email_from_db_query_result>`), and creates an email **draft only**. No mail-sending library is used anywhere in the codebase. Every draft pauses at the LangGraph `approval_gate` until a human approves or rejects it.
+4. **`rest_api_call`**: Safe, read-only HTTP `GET` tool strictly restricted to `REST_API_ALLOWLIST` (exact scheme, host, port, and path-prefix matching). Rejects non-`GET` methods, non-`http`/`https` schemes, embedded credentials, and redirects (`follow_redirects=False`), with configurable timeout (`REST_API_TIMEOUT_SECONDS`, max `15s`) and response size cap (`16 KB` raw / `4000` char preview).
 
 ## How to Run (Windows PowerShell)
 
@@ -143,6 +144,9 @@ All variable names are listed in `.env.example` (no real values or secrets):
 | `OLLAMA_TIMEOUT_SECONDS` | HTTP timeout for Ollama calls | `60` |
 | `AGENT_MAX_STEPS` | Loop guard for `agent` node | `8` |
 | `VECTOR_STORE_PATH` | Path to local vector store JSON | `backend/data/vector_store.json` |
+| `CHECKPOINT_DB_PATH` | Path to persistent SQLite LangGraph checkpoint DB | `backend/data/checkpoints.sqlite` |
+| `REST_API_ALLOWLIST` | Comma-separated approved URL prefixes for `rest_api_call` (`GET` only) | `http://127.0.0.1:8000/health` |
+| `REST_API_TIMEOUT_SECONDS` | Timeout for `rest_api_call` (clamped `1–15s`) | `5.0` |
 | `API_HOST` | FastAPI bind host | `127.0.0.1` |
 | `API_PORT` | FastAPI bind port | `8000` |
 | `CORS_ORIGINS` | Comma-separated allowed origins | `http://localhost:5173,http://127.0.0.1:5173` |
@@ -150,14 +154,17 @@ All variable names are listed in `.env.example` (no real values or secrets):
 
 ## API Endpoints
 
-| Method | Path | Description |
-| --- | --- | --- |
-| `GET` | `/health` | Checks Supabase Postgres reachability, Ollama reachability, and availability of both configured models. Returns `database: "ok" \| "error"` and `ollama: "ok" \| "error"`. |
-| `POST` | `/tasks` | Starts a task (`{ "prompt": "...", "session_id": "..." }`). Returns full task state, plan, steps, tool calls, pending draft (if paused), and result or safe error. |
-| `GET` | `/tasks` | Lists recent task summaries (query param `limit`, 1–100). |
-| `GET` | `/tasks/{id}` | Returns full task document including steps, tool-call log, pending draft, and result. |
-| `POST` | `/tasks/{id}/approve` | Resumes an interrupted task and approves the pending email draft (finalized only, never sent). Optional `{ "note": "..." }`. Returns `409` with a clear message if the in-memory checkpoint expired after a restart. |
-| `POST` | `/tasks/{id}/reject` | Resumes an interrupted task, rejects and discards the draft. Optional `{ "note": "..." }`. |
+| Method | Path | Auth | Description |
+| --- | --- | --- | --- |
+| `GET` | `/health` | Public | Liveness/readiness check (no user data). Returns `database: "ok" \| "error"` and `ollama: "ok" \| "error"`. |
+| `POST` | `/auth/signup` | Public | Creates a Supabase Auth email/password account. |
+| `POST` | `/auth/login` | Public | Signs in via Supabase Auth and returns a Bearer JWT (`access_token`). |
+| `GET` | `/auth/me` | Bearer JWT | Returns the signed-in user's `id` and `email`. |
+| `POST` | `/tasks` | Bearer JWT | Starts a task owned by the signed-in user (`{ "prompt": "...", "session_id": "..." }`). |
+| `GET` | `/tasks` | Bearer JWT | Lists recent task summaries belonging to the signed-in user (`limit`, 1–100). |
+| `GET` | `/tasks/{id}` | Bearer JWT | Returns full task document if owned by the signed-in user (`404` otherwise). |
+| `POST` | `/tasks/{id}/approve` | Bearer JWT | Resumes a persisted approval checkpoint owned by the signed-in user (draft finalized, never sent). |
+| `POST` | `/tasks/{id}/reject` | Bearer JWT | Resumes a persisted approval checkpoint owned by the signed-in user and discards the draft. |
 
 ## Reliability & Evaluation (`qwen2.5:3b`)
 
@@ -211,9 +218,9 @@ Measured hardware on this machine: **7.65 GB RAM** (`0.79 GB` free under normal 
 
 ## Limits and Known Issues
 
-- **In-memory checkpoints:** LangGraph's `InMemorySaver` stores paused interrupt checkpoints in RAM. Task logs, plans, tool calls, and draft records persist in Supabase Postgres, but if you restart FastAPI while a task is `awaiting_approval`, resuming that old task returns HTTP `409` explaining that the session expired after a restart.
+- **Saved local checkpoints:** LangGraph approvals persist in SQLite (`backend/data/checkpoints.sqlite`), surviving FastAPI restarts. If the `.sqlite` file is deleted while a task is `awaiting_approval`, resuming returns HTTP `409` asking the user to re-run the task.
 - **Synchronous execution per request:** `POST /tasks` and `POST /tasks/{id}/approve` wait for the local Ollama run to finish before returning, so the UI shows a working indicator rather than token-by-token streaming.
 - **Local vector store:** Policy/FAQ embeddings still live in `backend/data/vector_store.json` (not yet migrated to `pgvector`).
 - **Draft-only email:** There is intentionally no SMTP/email-sending integration.
-- **Single-user local prototype:** No authentication/login flow is included (backend uses a server-side secret key with RLS enabled and public access revoked).
+- **Auth & ownership:** All data-reading and approval endpoints require a verified Supabase Auth Bearer JWT and scope tasks by `user_id`. (Pre-existing legacy tasks created before auth was added have `user_id = NULL` and are not exposed to signed-in users.)
 - **Synthetic data only:** All seeded candidates use fake names and `@example.com` addresses.
