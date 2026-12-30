@@ -11,13 +11,24 @@ env/
 # Environment & secrets
 .env
 .env.local
+.env.local-db
 .env.*.local
+!.env.example
+!.env.local-db.example
 
 # Generated local data
 backend/data/*.json
 backend/data/*.sqlite
+backend/data/*.sqlite-*
+backend/data/*.sqlite.lock
 backend/data/*.db
+**/*.sqlite-wal
+**/*.sqlite-shm
+**/*.sqlite.lock
 !backend/data/.gitkeep
+
+# Temporary patch artifacts
+*.patch
 
 # Node / Vite
 frontend/node_modules/

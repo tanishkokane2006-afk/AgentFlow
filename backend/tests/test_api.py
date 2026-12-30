@@ -23,6 +23,7 @@ class InMemoryTableQuery:
         self._rows: list[dict[str, Any]] | None = None
         self._op: str = "select"
         self._payload: dict[str, Any] | None = None
+        self._filters: list[tuple[str, Any]] = []
         self._order_col: str | None = None
         self._order_desc: bool = False
         self._limit_val: int | None = None
@@ -32,6 +33,16 @@ class InMemoryTableQuery:
         self._rows = [dict(d) for d in self._store.values()]
         return self
 
+    def insert(self, doc: dict[str, Any]):
+        self._op = "insert"
+        self._payload = dict(doc)
+        return self
+
+    def update(self, updates: dict[str, Any]):
+        self._op = "update"
+        self._payload = dict(updates)
+        return self
+
     def upsert(self, doc: dict[str, Any], on_conflict: str | None = None):
         self._op = "upsert"
         self._key_field = on_conflict or self._key_field
@@ -39,8 +50,16 @@ class InMemoryTableQuery:
         return self
 
     def eq(self, col: str, val: Any):
+        self._filters.append((col, val))
         if self._rows is not None:
             self._rows = [r for r in self._rows if r.get(col) == val]
+        return self
+
+    def is_(self, col: str, val: Any):
+        target = None if val == "null" else val
+        self._filters.append((col, target))
+        if self._rows is not None:
+            self._rows = [r for r in self._rows if r.get(col) is target]
         return self
 
     def in_(self, col: str, vals: list[Any]):
@@ -59,6 +78,17 @@ class InMemoryTableQuery:
         return self
 
     def execute(self) -> FakeResp:
+        if self._op == "insert" and self._payload is not None:
+            key = self._payload[self._key_field]
+            self._store[key] = dict(self._payload)
+            return FakeResp([dict(self._store[key])])
+        if self._op == "update" and self._payload is not None:
+            matched: list[dict[str, Any]] = []
+            for row in self._store.values():
+                if all(row.get(col) == val for col, val in self._filters):
+                    row.update(self._payload)
+                    matched.append(dict(row))
+            return FakeResp(matched)
         if self._op == "upsert" and self._payload is not None:
             key = self._payload[self._key_field]
             if key in self._store:
@@ -142,13 +172,13 @@ def test_approve_email_draft_flow(monkeypatch):
         AIMessage(content="The email draft has been approved and finalized (not sent)."),
     ]
     client, fake_db = _make_client(scripted, monkeypatch)
+    runner = client.app.state.runner
 
-    create_resp = client.post(
-        "/tasks",
-        json={"prompt": "Draft an email to Aarav about the Python role", "session_id": "sess_test"},
+    task = runner.start_task(
+        prompt="Draft an email to Aarav about the Python role",
+        session_id="sess_test",
+        user_id="user-aaa",
     )
-    assert create_resp.status_code == 201
-    task = create_resp.json()
     assert task["status"] == "awaiting_approval"
     assert task["pending_draft"] is not None
     assert task["pending_draft"]["status"] == "pending_approval"
@@ -162,16 +192,31 @@ def test_approve_email_draft_flow(monkeypatch):
     assert get_resp.json()["status"] == "awaiting_approval"
 
     approve_resp = client.post(f"/tasks/{task_id}/approve", json={"note": "Looks good"})
-    assert approve_resp.status_code == 200
-    approved = approve_resp.json()
+    assert approve_resp.status_code == 202
+    queued_approval = approve_resp.json()
+    assert queued_approval["status"] == "queued"
+    assert queued_approval["pending_decision"] == "approved"
+    assert queued_approval["approval_note"] == "Looks good"
+
+    # Duplicate approve replays idempotently; opposite reject conflicts.
+    replay_resp = client.post(f"/tasks/{task_id}/approve", json={"note": "Looks good"})
+    assert replay_resp.status_code == 202
+    assert replay_resp.headers.get("X-Idempotent-Replay") == "true"
+    assert client.post(f"/tasks/{task_id}/reject", json={}).status_code == 409
+
+    # Direct synchronous resume helper remains intact for direct runner tests.
+    fake_db.stores["tasks"][task_id]["status"] = "awaiting_approval"
+    fake_db.stores["tasks"][task_id]["pending_decision"] = None
+    outcome, approved = runner.resolve_approval(
+        task_id=task_id, decision="approved", note="Looks good", user_id="user-aaa"
+    )
+    assert outcome == "ok"
+    assert approved is not None
     assert approved["status"] == "completed"
     assert approved["pending_draft"]["status"] == "approved"
     assert approved["pending_draft"]["note"] == "Looks good"
     assert approved["tool_calls"][0]["status"] == "approved"
     assert "finalized" in approved["result"].lower()
-
-    again_resp = client.post(f"/tasks/{task_id}/approve", json={})
-    assert again_resp.status_code == 409
 
     draft_id = approved["pending_draft"]["draft_id"]
     assert fake_db.stores["email_drafts"][draft_id]["status"] == "approved"
@@ -196,10 +241,12 @@ def test_reject_email_draft_discards_draft(monkeypatch):
         ),
     ]
     client, fake_db = _make_client(scripted, monkeypatch)
+    runner = client.app.state.runner
 
-    create_resp = client.post("/tasks", json={"prompt": "Draft a follow-up email to Meera"})
-    assert create_resp.status_code == 201
-    task = create_resp.json()
+    task = runner.start_task(
+        prompt="Draft a follow-up email to Meera",
+        user_id="user-aaa",
+    )
     assert task["status"] == "awaiting_approval"
     draft_id = task["pending_draft"]["draft_id"]
 
@@ -207,8 +254,19 @@ def test_reject_email_draft_discards_draft(monkeypatch):
         f"/tasks/{task['task_id']}/reject",
         json={"note": "Tone needs editing"},
     )
-    assert reject_resp.status_code == 200
-    rejected = reject_resp.json()
+    assert reject_resp.status_code == 202
+    assert reject_resp.json()["status"] == "queued"
+    assert reject_resp.json()["pending_decision"] == "rejected"
+    assert reject_resp.json()["approval_note"] == "Tone needs editing"
+
+    # Direct synchronous resume helper remains intact for direct runner tests.
+    fake_db.stores["tasks"][task["task_id"]]["status"] = "awaiting_approval"
+    fake_db.stores["tasks"][task["task_id"]]["pending_decision"] = None
+    outcome, rejected = runner.resolve_approval(
+        task_id=task["task_id"], decision="rejected", note="Tone needs editing", user_id="user-aaa"
+    )
+    assert outcome == "ok"
+    assert rejected is not None
     assert rejected["status"] == "rejected"
     assert rejected["pending_draft"] is None
     assert rejected["tool_calls"][0]["status"] == "rejected"
@@ -220,10 +278,9 @@ def test_reject_email_draft_discards_draft(monkeypatch):
 def test_ollama_down_returns_clean_error(monkeypatch):
     scripted = [ConnectionError("connection refused")]
     client, _ = _make_client(scripted, monkeypatch)
+    runner = client.app.state.runner
 
-    resp = client.post("/tasks", json={"prompt": "List open jobs"})
-    assert resp.status_code == 201
-    body = resp.json()
+    body = runner.start_task(prompt="List open jobs", user_id="user-aaa")
     assert body["status"] == "failed"
     assert "unreachable" in body["error"].lower()
     assert "Traceback" not in (body["result"] or "")
@@ -261,6 +318,7 @@ def test_list_tasks_and_health(monkeypatch):
 
 def test_checkpoint_missing_returns_clear_409_message(monkeypatch):
     client, fake_db = _make_client([], monkeypatch)
+    runner = client.app.state.runner
     fake_db.stores["tasks"]["task_stale"] = {
         "task_id": "task_stale",
         "session_id": "sess_stale",
@@ -281,16 +339,22 @@ def test_checkpoint_missing_returns_clear_409_message(monkeypatch):
         "created_at": "2026-12-26T00:00:00+00:00",
         "updated_at": "2026-12-26T00:00:00+00:00",
     }
+    # Direct runner still reports checkpoint_missing cleanly.
+    outcome, _ = runner.resolve_approval("task_stale", decision="approved", note="Try approve", user_id="user-aaa")
+    assert outcome == "checkpoint_missing"
+
+    # API enqueues asynchronously without opening SQLite.
     resp = client.post("/tasks/task_stale/approve", json={"note": "Try approve"})
-    assert resp.status_code == 409
-    assert "checkpoint is missing" in resp.json()["detail"].lower()
+    assert resp.status_code == 202
+    assert resp.json()["status"] == "queued"
+    assert resp.json()["pending_decision"] == "approved"
 
 
 def test_database_error_returns_clean_503(monkeypatch):
     from app.db import DatabaseError
 
     class BrokenRunner:
-        def list_tasks(self, limit=30, user_id=None):
+        def list_tasks(self, limit=30, user_id=None, status=None):
             raise DatabaseError("SUPABASE_SECRET_KEY is not configured in .env.")
 
     app = create_app(runner_override=BrokenRunner())
@@ -348,10 +412,10 @@ def test_users_cannot_access_or_approve_other_users_tasks(monkeypatch):
     runner = TaskRunner(llm_factory=lambda _tools: llm, checkpointer=InMemorySaver())
     app = create_app(runner_override=runner)
 
-    # User A creates a pending draft task.
+    # User A creates a pending draft task (executed directly until Phase 2 worker lands).
     app.dependency_overrides[get_current_user] = lambda: AuthUser(id="user-a", email="a@example.com")
     client = TestClient(app)
-    created = client.post("/tasks", json={"prompt": "Draft email to Aarav"}).json()
+    created = runner.start_task(prompt="Draft email to Aarav", user_id="user-a")
     task_id = created["task_id"]
     assert created["status"] == "awaiting_approval"
 
@@ -361,6 +425,8 @@ def test_users_cannot_access_or_approve_other_users_tasks(monkeypatch):
     assert client.get(f"/tasks/{task_id}").status_code == 404
     assert client.post(f"/tasks/{task_id}/approve", json={}).status_code == 404
     assert client.post(f"/tasks/{task_id}/reject", json={}).status_code == 404
+    assert client.post(f"/tasks/{task_id}/cancel").status_code == 404
+    assert client.post(f"/tasks/{task_id}/retry").status_code == 404
 
 
 def test_login_and_signup_never_mutate_singleton_db_client(monkeypatch):

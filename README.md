@@ -1,226 +1,287 @@
 # AgentFlow
 
-AgentFlow is a local-LLM agentic AI workflow assistant backed by **Supabase Postgres**. You type a plain-English business task (for example, *"Shortlist candidates with Python skills and CGPA above 8.5, then draft an email to them"* or *"List all open job postings"*), and the agent plans steps, selects tools via local Ollama tool calling, runs them safely, pauses for human approval before finalizing any email draft, and logs every step in Supabase Postgres.
+AgentFlow is an asynchronous, local-LLM agentic AI workflow platform built with **FastAPI**, **LangGraph**, **Ollama**, **Supabase PostgreSQL**, optional **Redis**, and **React 18 + Vite**.
 
-> **API keys required:** Inference runs locally through Ollama (no LLM API key needed), **but** the backend connects to **Supabase Postgres** using a server-side secret key (`SUPABASE_SECRET_KEY`, backend-only in `.env`).
+Submit a plain-English business task (for example, *"Shortlist candidates with Python skills and CGPA above 8.5, then draft an email to them"*), and AgentFlow returns **`HTTP 202 Accepted`**, persists the task in PostgreSQL, and hands execution off to an **independent durable background worker**. The worker plans steps, calls allowlisted tools, pauses at a persisted LangGraph checkpoint for **human approval** before finalizing any email draft, writes lifecycle events through a **transactional outbox**, and exposes structured JSON logs and Prometheus metrics.
 
-## Stack
+> **No Kafka required:** AgentFlow intentionally uses a **PostgreSQL transactional outbox** (`internal_draft_audit` delivered by the worker; `event_bus` retained and safely archived via `maintain_outbox.py`) instead of operating a Kafka broker for single-worker local deployments.
+>
+> **API keys required:** LLM inference runs locally via Ollama (no LLM API key needed). The backend connects to **Supabase PostgreSQL** using a backend-only secret key (`SUPABASE_SECRET_KEY` in `.env`).
 
-- **Backend:** Python 3.11+ (tested on Python 3.14.2), FastAPI, Pydantic, `supabase` (`2.34.3`)
-- **Agent Orchestration:** LangGraph (`StateGraph`, `interrupt`, `Command(resume=...)`, persistent `SqliteSaver` in `backend/data/checkpoints.sqlite`) + `langchain-ollama`
-- **Local Models (Ollama):**
-  - Chat / Tool Calling: `qwen2.5:3b` (chosen to fit in 4 GB VRAM / 7.65 GB RAM; supports native tool calling)
-  - Embeddings: `nomic-embed-text`
-- **Database & Vector Store:** Supabase Postgres (`public.candidates`, `public.job_postings`, `public.tasks`, `public.email_drafts` with Row Level Security enabled and `anon`/`authenticated` access revoked) + local JSON cosine-similarity vector store (`backend/data/vector_store.json`)
-- **Frontend:** React 18 + Vite 5 (responsive ChatGPT-style thread dashboard with Markdown tables, light/dark mode, history drawer, and collapsible activity trace)
+---
 
 ## Architecture
 
 ```mermaid
 flowchart TD
-    UI["React + Vite Dashboard"] -->|HTTP JSON| API["FastAPI Backend"]
-    API --> Runner["TaskRunner (session memory + persistence)"]
+    UI["React 18 + Vite Dashboard (127.0.0.1)"] -->|"Bearer JWT / HTTP JSON"| API["FastAPI API Process (stateless, no SQLite)"]
+    API -->|"202 Accepted (pending -> queued)"| PG[("Supabase PostgreSQL 17\n+ RLS + Atomic RPCs\n+ Transactional Outbox")]
+    API -.->|"Optional cache (fail-open, gen+task_version)"| Redis[("Redis 7 (optional)")]
+
+    Worker["Independent Background Worker\n(SingleInstanceLock + heartbeat + fencing)"] -->|"claim_next_task\n(FOR UPDATE SKIP LOCKED)"| PG
+    Worker -->|"commit_task_transition\n+ draft.audit_upsert outbox"| PG
+    Worker -->|"OutboxProcessor\n(internal_draft_audit only)"| PG
+    Worker -.->|"Advisory lock (never authoritative)"| Redis
+
+    Worker --> Runner["TaskRunner + ExecutionGuard"]
     Runner --> Graph["LangGraph StateGraph"]
+    Runner <-->|"Sole owner (FencedCheckpointer)"| SQLite[("checkpoints.sqlite\n(named volume /data)")]
 
-    Graph --> Router["route_intent (deterministic regex)"]
-    Router --> Plan["plan node"]
-    Plan --> Agent["agent node (LLM + max_steps)"]
-    Agent -->|tool_calls| Tools["tools node"]
-    Agent -->|skipped tool / empty retry| Nudge["router_nudge (bounded)"]
-    Nudge --> Agent
-    Agent -->|no tool_calls| Respond["respond node"]
-
-    Tools --> T1["db_query (read-only)"]
+    Graph --> Router["route_intent (regex)"] --> Plan["plan"] --> Agent["agent (Ollama qwen2.5:3b)"]
+    Agent -->|tool_calls| Tools["tools (4 allowlisted tools)"]
+    Tools --> T1["db_query (read-only PG)"]
     Tools --> T2["document_search (local vectors)"]
     Tools --> T3["email_draft (draft only)"]
-
-    T1 --> Supa[("Supabase Postgres")]
-    T2 --> VS[("vector_store.json")]
-    T3 -->|pending_approval| Gate["approval_gate (LangGraph interrupt)"]
-    Gate -->|POST /approve| Agent
-    Gate -->|POST /reject| Respond
-
-    Respond --> Supa
-    Runner --> Supa
+    Tools --> T4["rest_api_call (GET allowlist)"]
+    T3 -->|interrupt| Gate["approval_gate"]
+    Gate -->|"POST /approve or /reject (202)\nCommand(resume=...)"| Worker
+    Agent -->|done| Respond["respond"]
 ```
+
+### Core Engineering Guarantees
+
+- **Independent API & Worker Processes:** `api` never opens or mounts `checkpoints.sqlite` (`API_ENABLE_CHECKPOINTER=false`). Only the single `worker` owns SQLite, guarded by an OS-level `SingleInstanceLock` (`fcntl.flock` / `msvcrt.locking`).
+- **Atomic Claiming & Fencing (At-Least-Once):** Tasks are claimed via `FOR UPDATE SKIP LOCKED` RPCs with UUID `lease_token`s, heartbeat renewal, bounded exponential retries, and `attempt_count < max_attempts` enforcement. `ExecutionGuard` + `FencedCheckpointer` block stale workers from writing to SQLite after lease loss, cancellation, timeout, or shutdown. If an execution thread remains stuck past `WORKER_DRAIN_SECONDS`, the worker exits immediately via `os._exit(1)` rather than releasing the lease underneath a live thread.
+- **Human Approval & Checkpoint Resume:** `email_draft` never sends email. Execution pauses at LangGraph `interrupt`; `POST /tasks/{id}/approve` and `/reject` return `202 Accepted` and record `pending_decision`, and the worker resumes the exact `thread_id = task_id` checkpoint via `Command(resume=...)`. Cancelled tasks with an existing `pending_decision` block ordinary manual retry (`HTTP 409`) so old decisions are never silently resumed.
+- **Transactional Outbox & Audit History:** Worker commits task transitions, `task_events`, `task_retry_history`, and self-contained `draft.audit_upsert` outbox events atomically in one PostgreSQL transaction (`use_atomic_commit=True`, fail-fast startup check, **zero** REST fallback). Audit tables (`task_events`, `task_retry_history`, `outbox_events`) use `ON DELETE RESTRICT`. Aged `event_bus` `pending` rows and aged `delivered` `internal_draft_audit` rows move cleanly to `outbox_events_archive` via `backend/scripts/maintain_outbox.py` (`--dry-run` default).
+- **Optional Redis (Disabled by Default):** Generation-based cache invalidation + DB trigger monotonic `task_version` prevent stale cache repopulation. Redis locks are strictly advisory; PostgreSQL lease fencing and OS SQLite locking remain authoritative. Failures fail open to PostgreSQL without marking `/health` or `/readyz` unhealthy.
+- **Observability:** Structured JSON logs (`request_id`, `task_id`, `worker_id`, secret redaction, `httpx`/`httpcore` quieted to `WARNING` unless `LOG_LEVEL=DEBUG`), `/healthz`, `/readyz`, `/metrics` (Prometheus text), `/metrics/summary` (compact aggregate RPC, zero PII), and worker `/healthz` + `/metrics` server.
+
+---
 
 ## Exact Tools (Four Total)
 
-1. **`db_query`**: Safe, read-only queries over Supabase Postgres tables `candidates` and `job_postings` only, translated to parameterized PostgREST SDK calls. Enforces allowlisted tables, columns, enums (`status`: `'open'`/`'closed'`, `employment_type`: `'Full-time'`/`'Internship'`, `branch`: `CSE`/`IT`/`AI&DS`/`ECE`/`ME`), allowlisted operators (`$gt`, `$gte`, `$lt`, `$lte`, `$eq`, `$ne`, `$in`, `$nin`, `$regex`, `$options`), regex safety checks, actionable error feedback, and a hard cap of `25` rows per query.
-2. **`document_search`**: Semantic search over 5 seeded policy/FAQ documents using Ollama `nomic-embed-text` embeddings and a local JSON vector store (`backend/data/vector_store.json`) ranked by cosine similarity (max `top_k = 5`).
-3. **`email_draft`**: Validates recipients, subject, and body (rejecting placeholder addresses like `<email_from_db_query_result>`), and creates an email **draft only**. No mail-sending library is used anywhere in the codebase. Every draft pauses at the LangGraph `approval_gate` until a human approves or rejects it.
-4. **`rest_api_call`**: Safe, read-only HTTP `GET` tool strictly restricted to `REST_API_ALLOWLIST` (exact scheme, host, port, and path-prefix matching). Rejects non-`GET` methods, non-`http`/`https` schemes, embedded credentials, and redirects (`follow_redirects=False`), with configurable timeout (`REST_API_TIMEOUT_SECONDS`, max `15s`) and response size cap (`16 KB` raw / `4000` char preview).
+1. **`db_query`**: Read-only queries over `candidates` and `job_postings` via parameterized PostgREST SDK calls. Allowlisted tables, columns, enums (`status`, `employment_type`, `branch`), and operators (`$gt`, `$gte`, `$lt`, `$lte`, `$eq`, `$ne`, `$in`, `$nin`, `$regex`, `$options`), hard cap `25` rows.
+2. **`document_search`**: Semantic search over 5 seeded policy/FAQ documents via Ollama `nomic-embed-text` embeddings and local JSON vector store (`backend/data/vector_store.json`, max `top_k = 5`).
+3. **`email_draft`**: Validates recipients, subject, and body (rejecting placeholders) and stores a **draft only**. No mail-sending library exists anywhere in the repo. Always triggers human approval.
+4. **`rest_api_call`**: Read-only HTTP `GET` strictly restricted to `REST_API_ALLOWLIST` (exact scheme, host, port, path-prefix match; blocks embedded credentials and redirects; timeout clamped `1–15s`; `16 KB` cap).
 
-## How to Run (Windows PowerShell)
+---
 
-### 1. Prerequisites
+## Stack
 
-- Python 3.11+
-- Node.js 18+
-- A **Supabase** project with the 4 `public` tables created (`candidates`, `job_postings`, `tasks`, `email_drafts`) and RLS enabled
-- Ollama installed locally with models pulled:
+- **Backend:** Python 3.11+ (tested on Python 3.14.2), FastAPI, Pydantic, `supabase==2.34.3`, optional `redis>=5.0.0`
+- **Orchestration & Models:** LangGraph (`StateGraph`, `interrupt`, `Command(resume=...)`, `SqliteSaver`), Ollama `qwen2.5:3b` (chat/tools) + `nomic-embed-text` (embeddings)
+- **Database:** Supabase PostgreSQL 17 (RLS enabled, `anon`/`authenticated` revoked, `service_role`-only `SECURITY DEFINER` RPCs with fixed `search_path = public, pg_temp`)
+- **Frontend:** React 18 + Vite 5 (bound explicitly to `127.0.0.1`), Vitest 2 + React Testing Library
+- **Containers:** Non-root `python:3.12-slim` Dockerfiles + Compose (`api` `512m`, `worker` `768m`, optional `redis` `128m` and `local-db` profiles)
 
+---
+
+## Database Migrations & Prerequisites
+
+All migrations in [backend/migrations/README.md](file:///backend/migrations/README.md) are **manual-control**, additive, and paired with `.down.sql` rollbacks.
+
+**Required apply order:**
+1. `001_async_task_statuses.up.sql`
+2. `002_worker_leases.up.sql`
+3. `002_worker_claim_rpc.up.sql`
+4. `003_approval_resume.up.sql`
+5. `004_events_logs_outbox.up.sql`
+6. `004_events_outbox_rpc.up.sql`
+7. `005_task_version.up.sql`
+8. `006_observability_and_retention.up.sql`
+
+> **Operational Requirement:** `python -m app.worker` requires migrations **`001`–`006`** and runs a **read-only fail-fast startup check** (`verify_worker_schema_ready()`). If required columns or `get_system_metrics()` are missing, the worker aborts with exit code **`3`** instead of falling back to non-atomic REST writes. `API_USE_ATOMIC_RPCS` defaults to `false` for backward compatibility and should only be set to `true` after migrations `001`–`006` are applied.
+
+**Outbox retention CLI (manual / scheduled):**
+```powershell
+# Read-only inspection (default)
+backend\.venv\Scripts\python.exe backend\scripts\maintain_outbox.py --destination event_bus --older-than-days 14
+
+# Explicitly archive eligible rows into public.outbox_events_archive
+backend\.venv\Scripts\python.exe backend\scripts\maintain_outbox.py --destination event_bus --older-than-days 14 --apply
+```
+
+---
+
+## How to Run Locally (Windows PowerShell)
+
+### Option A — Local Python + Vite (with migrated Supabase + Ollama)
+
+1. Pull local Ollama models (default port **`11434`**):
 ```powershell
 ollama pull qwen2.5:3b
 ollama pull nomic-embed-text
 ```
 
-> Note: On this machine `OLLAMA_HOST` is configured as `127.0.0.1:11436`. Adjust `OLLAMA_BASE_URL` in `.env` to match your Ollama port (default is `http://127.0.0.1:11434`).
-
-### 2. Configure Supabase & Environment
-
-1. In the **Supabase Dashboard**, open your project → **Settings → API Keys**.
-2. Copy your **Project URL** (`https://<ref>.supabase.co`) and **Secret key** (`sb_secret_...`; legacy `service_role` also works via fallback). Keep the secret key **backend-only**—never expose it to the frontend or commit `.env`.
-3. Copy `.env.example` to `.env` and fill in values:
-
+2. Configure `.env` from `.env.example` (never commit `.env` or expose `SUPABASE_SECRET_KEY` to the frontend):
 ```powershell
 Copy-Item .env.example .env
 ```
 
-Example `.env`:
-
-```env
-SUPABASE_URL=https://<your-project-ref>.supabase.co
-SUPABASE_SECRET_KEY=sb_secret_...
-OLLAMA_BASE_URL=http://127.0.0.1:11436
-OLLAMA_MODEL=qwen2.5:3b
-OLLAMA_EMBED_MODEL=nomic-embed-text
-OLLAMA_TIMEOUT_SECONDS=120
-AGENT_MAX_STEPS=8
-VECTOR_STORE_PATH=backend/data/vector_store.json
-API_HOST=127.0.0.1
-API_PORT=8000
-CORS_ORIGINS=http://localhost:5173,http://127.0.0.1:5173
-VITE_API_BASE_URL=http://127.0.0.1:8000
-```
-
-### 3. Install Backend Dependencies & Seed Data
-
+3. Install dependencies and seed data (generates `backend/data/vector_store.json`):
 ```powershell
 python -m venv backend\.venv
 backend\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
-backend\.venv\Scripts\python.exe backend\scripts\test_ollama.py
+# Run from the repository root.
+# Prerequisites: .env configured (SUPABASE_URL, SUPABASE_SECRET_KEY, OLLAMA_BASE_URL),
+# Supabase tables candidates & job_postings created, and Ollama running with nomic-embed-text pulled.
 backend\.venv\Scripts\python.exe backend\scripts\seed_data.py --reset
 ```
 
-*(Use `--skip-vectors` if `backend/data/vector_store.json` is already generated.)*
+*(Pass `--skip-vectors` only when `backend/data/vector_store.json` already exists.)*
 
-### 4. Start the Backend (Terminal 1)
-
+4. Run API (Terminal 1), Worker (Terminal 2), and Frontend (Terminal 3):
 ```powershell
+# Terminal 1 — API
 Set-Location backend
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
-```
 
-### 5. Install & Start the Frontend (Terminal 2)
+# Terminal 2 — Background worker (requires migrations 001..006)
+Set-Location backend
+.\.venv\Scripts\python.exe -m app.worker
 
-```powershell
+# Terminal 3 — React UI (binds strictly to 127.0.0.1:5173)
 Set-Location frontend
 npm install
-npm run dev -- --host 127.0.0.1 --port 5173 --strictPort
+npm run dev
 ```
 
-Open `http://127.0.0.1:5173`.
+### Option B — Docker Compose
 
-### 6. Run Tests
+> **Fresh-clone prerequisite:** `backend/data/vector_store.json` is gitignored and **must exist before running `docker compose build`** because both `backend/Dockerfile` and `backend/worker.Dockerfile` copy it into the image (`COPY --chown=appuser:appuser backend/data/vector_store.json ./data/vector_store.json`). A fresh clone cannot build Docker images until you generate it from the repository root:
+>
+> ```powershell
+> # Prerequisites: Python venv installed, .env configured (SUPABASE_URL, SUPABASE_SECRET_KEY, OLLAMA_BASE_URL),
+> # Supabase tables candidates & job_postings created, and Ollama running with nomic-embed-text pulled.
+> backend\.venv\Scripts\python.exe backend\scripts\seed_data.py --reset
+> ```
 
 ```powershell
-backend\.venv\Scripts\python.exe -m pytest backend -v
+# Default stack against Supabase (loads .env)
+docker compose up --build
+
+# Include optional Redis 7 (also set REDIS_ENABLED=true and INSTALL_REDIS=true)
+docker compose --profile redis up --build
+
+# Isolated local PostgreSQL 17 + PostgREST (clears env_file so .env is NOT loaded)
+Copy-Item .env.local-db.example .env.local-db
+docker compose -f docker-compose.yml -f docker-compose.local-db.yml --env-file .env.local-db --profile local-db up --build
 ```
 
-*(Tests mock both Supabase and the LLM, so they run fast and offline.)*
+> Note: `postgrest` alone does not include Supabase Auth (`/auth/v1`). Apply migrations `001`–`006` to the local DB and point `LOCAL_SUPABASE_URL` at a local auth/PostgREST gateway (e.g., Supabase CLI / GoTrue) for end-to-end login testing.
 
-## Environment Variables
+### Run Tests & Build
 
-All variable names are listed in `.env.example` (no real values or secrets):
+```powershell
+# Backend tests (offline / mocked Supabase & LLM)
+backend\.venv\Scripts\python.exe -m pytest backend -q
 
-| Variable | Purpose | Default in code |
-| --- | --- | --- |
-| `SUPABASE_URL` | Supabase project API URL (`https://<ref>.supabase.co`) | *(required)* |
-| `SUPABASE_SECRET_KEY` | Backend-only Supabase secret key (`sb_secret_...`; falls back to `SUPABASE_SERVICE_ROLE_KEY`) | *(required)* |
-| `OLLAMA_BASE_URL` | Base URL for Ollama API | `OLLAMA_HOST` fallback or `http://127.0.0.1:11434` |
-| `OLLAMA_MODEL` | Tool-calling chat model | `qwen2.5:3b` |
-| `OLLAMA_EMBED_MODEL` | Local embedding model | `nomic-embed-text` |
-| `OLLAMA_TIMEOUT_SECONDS` | HTTP timeout for Ollama calls | `60` |
-| `AGENT_MAX_STEPS` | Loop guard for `agent` node | `8` |
-| `VECTOR_STORE_PATH` | Path to local vector store JSON | `backend/data/vector_store.json` |
-| `CHECKPOINT_DB_PATH` | Path to persistent SQLite LangGraph checkpoint DB | `backend/data/checkpoints.sqlite` |
-| `REST_API_ALLOWLIST` | Comma-separated approved URL prefixes for `rest_api_call` (`GET` only) | `http://127.0.0.1:8000/health` |
-| `REST_API_TIMEOUT_SECONDS` | Timeout for `rest_api_call` (clamped `1–15s`) | `5.0` |
-| `API_HOST` | FastAPI bind host | `127.0.0.1` |
-| `API_PORT` | FastAPI bind port | `8000` |
-| `CORS_ORIGINS` | Comma-separated allowed origins | `http://localhost:5173,http://127.0.0.1:5173` |
-| `VITE_API_BASE_URL` | Frontend API base URL | `http://127.0.0.1:8000` |
+# Frontend tests & production build
+npm --prefix frontend test
+npm --prefix frontend run build
+npm --prefix frontend audit --omit=dev
+```
+
+---
 
 ## API Endpoints
 
-| Method | Path | Auth | Description |
-| --- | --- | --- | --- |
-| `GET` | `/health` | Public | Liveness/readiness check (no user data). Returns `database: "ok" \| "error"` and `ollama: "ok" \| "error"`. |
-| `POST` | `/auth/signup` | Public | Creates a Supabase Auth email/password account. |
-| `POST` | `/auth/login` | Public | Signs in via Supabase Auth and returns a Bearer JWT (`access_token`). |
-| `GET` | `/auth/me` | Bearer JWT | Returns the signed-in user's `id` and `email`. |
-| `POST` | `/tasks` | Bearer JWT | Starts a task owned by the signed-in user (`{ "prompt": "...", "session_id": "..." }`). |
-| `GET` | `/tasks` | Bearer JWT | Lists recent task summaries belonging to the signed-in user (`limit`, 1–100). |
-| `GET` | `/tasks/{id}` | Bearer JWT | Returns full task document if owned by the signed-in user (`404` otherwise). |
-| `POST` | `/tasks/{id}/approve` | Bearer JWT | Resumes a persisted approval checkpoint owned by the signed-in user (draft finalized, never sent). |
-| `POST` | `/tasks/{id}/reject` | Bearer JWT | Resumes a persisted approval checkpoint owned by the signed-in user and discards the draft. |
+| Method | Path | Auth | Status | Description |
+| --- | --- | --- | --- | --- |
+| `GET` | `/healthz` | Public | `200` | Fast liveness probe (no external calls). |
+| `GET` | `/readyz` | Public | `200`/`503` | Readiness probe (DB + Ollama required; Redis advisory). |
+| `GET` | `/health` | Public | `200` | Detailed dependency health (`database`, `ollama`, `redis`). |
+| `GET` | `/metrics` | Optional Bearer* | `200`/`401`/`503` | Prometheus text metrics. |
+| `GET` | `/metrics/summary` | Optional Bearer* | `200`/`401`/`503` | JSON in-process metrics + DB aggregate RPC (no PII). |
+| `POST` | `/auth/signup` | Public | `201` | Create Supabase Auth account. |
+| `POST` | `/auth/login` | Public | `200` | Sign in and receive Bearer JWT. |
+| `GET` | `/auth/me` | Bearer JWT | `200` | Current authenticated user (`id`, `email`). |
+| `POST` | `/tasks` | Bearer JWT | **`202`** | Queue task (`Idempotency-Key` supported; `X-Idempotent-Replay: true`). |
+| `GET` | `/tasks` | Bearer JWT | `200` | Backward-compatible list + `X-Next-Cursor`, `X-Has-More` headers. |
+| `GET` | `/tasks/page` | Bearer JWT | `200` | Keyset-paginated envelope `{items, next_cursor, has_more}` with optional single `status`. |
+| `GET` | `/tasks/{id}` | Bearer JWT | `200`/`404` | Full task document (owner-scoped; supports `Cache-Control: no-cache`). |
+| `POST` | `/tasks/{id}/cancel` | Bearer JWT | `200`/`409` | Cancel active/waiting task (fenced cooperative abort). |
+| `POST` | `/tasks/{id}/retry` | Bearer JWT | **`202`**/`409` | Retry `failed` or non-approval `cancelled` task. |
+| `POST` | `/tasks/{id}/approve` | Bearer JWT | **`202`**/`409` | Queue checkpoint resume with `approved` decision (draft only). |
+| `POST` | `/tasks/{id}/reject` | Bearer JWT | **`202`**/`409` | Queue checkpoint resume with `rejected` decision (discards draft). |
+| `GET` | `/tasks/{id}/events` | Bearer JWT | `200`/`404` | Paginated business lifecycle events (owner-scoped). |
+| `GET` | `/tasks/{id}/logs` | Bearer JWT | `200`/`404` | Paginated worker diagnostic logs (owner-scoped). |
+| `GET` | `/tasks/{id}/retries` | Bearer JWT | `200`/`404` | Paginated failed-attempt retry history (owner-scoped). |
 
-## Reliability & Evaluation (`qwen2.5:3b`)
+\* When `APP_ENV=production` or `METRICS_REQUIRE_AUTH=true`, `/metrics` and `/metrics/summary` **fail closed (`503`)** if `METRICS_AUTH_TOKEN` is unset, and compare Bearer tokens in constant time via `hmac.compare_digest`.
 
-Small local models occasionally misfire on ambiguous natural prompts (for example, putting an email address into `name`, passing `"full_time"` instead of `"Full-time"`, placing `$options` at the top level of `filters`, or stopping after a lookup without calling `email_draft`). AgentFlow addresses this with five reliability layers:
+---
 
-1. **Strict Tool Schemas & Descriptions:** `DBQueryInput` uses `Literal` enums for `collection` and `sort_order`, nullable `limit` (defaulting safely to `10`), and every tool docstring clearly states **when to use** and **when not to use** it.
-2. **Actionable Validation Feedback:** `validate_db_query` enforces exact enum values (`status`: `'open'`/`'closed'`, `employment_type`: `'Full-time'`/`'Internship'`, `branch`: `CSE`/`IT`/`AI&DS`/`ECE`/`ME`), catches semantic mistakes (email address in `name`, raw operator strings as values, cross-table fields, top-level `$and`/`$regex`/`$options` with nested examples), and strips Pydantic error URLs in `_format_tool_error` so the model can self-correct within `max_steps`.
-3. **Empty-Result Hints & Single Retry:** When `db_query` returns `0` matches, it includes a `hint` listing valid columns and enum values, and `router_nudge_node` lets the model retry once before giving up.
-4. **System Prompt with Few-Shot Examples & Table Formatting:** `AGENT_SYSTEM_PROMPT` states plain tool-routing rules, 5 short few-shot examples, and ChatGPT-style Markdown table formatting rules for multi-row results.
-5. **Deterministic Intent Router (`backend/app/agent/router.py`):** A zero-LLM-call regex classifier runs before planning/agent turns. It flags `refusal_write`, `document`, `lookup`, `email`, and `lookup_and_email` intents, and `router_nudge_node` performs bounded corrective retries (max `2`) if a required tool is skipped.
+## Configuration Defaults
 
-### Live Eval Results — Supabase (`db_query`)
+All variables are listed in `.env.example`:
 
-Un-tuned single runs against the live Supabase Postgres backend with `qwen2.5:3b`:
+| Variable | Default in Code | Notes |
+| --- | --- | --- |
+| `SUPABASE_URL`, `SUPABASE_SECRET_KEY` | *(required)* | Backend-only; never expose to frontend. |
+| `OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Falls back to `OLLAMA_HOST` if set. |
+| `OLLAMA_MODEL` / `OLLAMA_EMBED_MODEL` | `qwen2.5:3b` / `nomic-embed-text` | Fits 4 GB VRAM / 7.65 GB RAM. |
+| `OLLAMA_TIMEOUT_SECONDS` | `60` | Per-request timeout. |
+| `AGENT_MAX_STEPS` | `8` | LangGraph loop guard. |
+| `VECTOR_STORE_PATH` | `backend/data/vector_store.json` | Local JSON cosine store. |
+| `CHECKPOINT_DB_PATH` | `backend/data/checkpoints.sqlite` | Worker-only (`/data/checkpoints.sqlite` in Docker). |
+| `REST_API_ALLOWLIST` / `REST_API_TIMEOUT_SECONDS` | `http://127.0.0.1:8000/health` / `5.0` | Clamped `1–15s`, `GET` only. |
+| `API_HOST` / `API_PORT` | `127.0.0.1` / `8000` | Local API bind. |
+| `API_ENABLE_CHECKPOINTER` | `false` | Must remain `false` so API never opens SQLite. |
+| `API_USE_ATOMIC_RPCS` | `false` | Enable only after migrations `001`–`006` are applied. |
+| `CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | Exposes `X-Idempotent-Replay`, `X-Next-Cursor`, `X-Has-More`, `X-Request-ID`. |
+| `WORKER_POLL_INTERVAL_SECONDS` / `WORKER_LEASE_SECONDS` | `2.0` / `60` | Lease clamped `10–600s`. |
+| `WORKER_HEARTBEAT_INTERVAL_SECONDS` / `WORKER_TASK_TIMEOUT_SECONDS` | `15.0` / `120.0` | Cooperative fencing + timeout. |
+| `WORKER_SHUTDOWN_GRACE_SECONDS` / `WORKER_DRAIN_SECONDS` | `30.0` / `10.0` | Graceful release before `os._exit(1)`. |
+| `WORKER_RETRY_BASE_SECONDS` / `WORKER_RETRY_MAX_SECONDS` / `WORKER_MAX_ATTEMPTS` | `5.0` / `300.0` / `3` | Bounded exponential backoff + jitter. |
+| `REDIS_ENABLED` / `REDIS_URL` | `false` / `""` | Optional advisory cache & locks. |
+| `REDIS_CACHE_TTL_ACTIVE_SECONDS` / `REDIS_CACHE_TTL_TERMINAL_SECONDS` | `15` / `300` | `failed`/`cancelled` use short TTL. |
+| `REDIS_CIRCUIT_BREAKER_THRESHOLD` / `COOLDOWN_SECONDS` | `3` / `15.0` | Fail-open outage protection. |
+| `APP_ENV` / `LOG_LEVEL` / `LOG_FORMAT` | `development` / `INFO` / `text` | Compose overrides `LOG_FORMAT=json`. |
+| `METRICS_AUTH_TOKEN` / `METRICS_REQUIRE_AUTH` | `""` / `false` | Fail-closed when `APP_ENV=production`. |
+| `WORKER_HEALTH_HOST` / `WORKER_HEALTH_PORT` / `WORKER_STALE_LOOP_SECONDS` | `127.0.0.1` / `0` / `180.0` | Compose sets port `8001`. |
+| `VITE_API_BASE_URL` | `http://127.0.0.1:8000` | Frontend API URL. |
 
-| Eval Suite | Run | Prompt File | Result File | Passed | Rate | Total Time | Avg / Task | Failures / Timeouts |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| **15-Prompt Dev Eval** | Initial Supabase run | `backend/evals/prompts_supabase.json` | [results_supabase.md](backend/evals/results_supabase.md) | `13/15` | **`86.7%`** | `232.3s` | `15.5s` | `email_draft_aarav` (`year: 2022` + literal `'<email_from_db_query_result>'`), `email_send_priya` (`status` on `candidates` + literal `'<email_from_db_query_result>'`). |
-| **20-Prompt Held-Out Eval** | Initial Supabase run | `backend/evals/heldout_prompts_supabase.json` | [heldout_results_supabase.md](backend/evals/heldout_results_supabase.md) | `17/20` | **`85.0%`** | `271.7s` | `13.6s` | `ho_q_remote_openings` (`employment_type: "Remote"`, fabricated `J123`), `ho_email_tanya_inline` (missed intent `"put together an outreach message"`), `ho_combo_docker_devops` (`60.5s` `ReadTimeout`). |
-| **15-Prompt Dev Eval** | **Rerun after fixes** | `backend/evals/prompts_supabase.json` | [results_supabase_rerun.md](backend/evals/results_supabase_rerun.md) | `15/15` | **`100.0%`** | `177.5s` | `11.8s` | None (`email_draft_aarav` and `email_send_priya` both passed). |
-| **20-Prompt Held-Out Eval** | **Rerun after fixes** | `backend/evals/heldout_prompts_supabase.json` | [heldout_results_supabase_rerun.md](backend/evals/heldout_results_supabase_rerun.md) | `6/20` | **`30.0%`** | `4374.3s` | `218.7s` | Prompts `#1–#6` all passed (`7.2s–8.1s`, incl. `ho_q_remote_openings`). `#7` (`431.1s`) and `#8` (`3890.0s`) hit `ReadTimeout` stalls, and `#9–#20` failed with `HTTP 503: Database service unavailable (ConnectError).` (Supabase/network unreachable during the rerun). |
+---
 
-Run the Supabase evals yourself:
+## Security & Rate Limiting Requirements
 
-```powershell
-# 15-prompt dev eval
-backend\.venv\Scripts\python.exe -u backend\evals\run_eval.py --label supabase-rerun-after-fixes --prompts backend\evals\prompts_supabase.json --timeout 60 --output-md backend\evals\results_supabase_rerun.md
+- **Application-level protections included:** Supabase JWT verification on every task/audit endpoint, strict owner scoping (`user_id`), strict pagination cursor validation (regex `^[A-Za-z0-9_-]{1,128}$` for `task_id`, canonical UUID for `event_id`, UTC ISO-8601 timestamp normalization) before PostgREST `.or_(...)` filters, baseline security headers (`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Permissions-Policy`), constant-time `hmac.compare_digest` metrics token verification, non-root containers, and `127.0.0.1`-bound Vite dev/preview servers.
+- **Reverse-proxy / API-gateway rate limiting required for public deployments:** AgentFlow intentionally does **not** include an in-memory application-level rate limiter (in-memory state does not synchronize across replicas, resets on restarts, and is bypassed behind multi-process servers). Before exposing this API beyond localhost, enforce rate limiting at your reverse proxy or API gateway (for example, Nginx `limit_req_zone`, Caddy, Cloudflare, or Kong) on:
+  - `POST /auth/login` and `POST /auth/signup` (strict per-IP limits against brute force)
+  - `POST /tasks`, `/approve`, `/reject`, `/retry` (per-user/IP limits to protect LLM and worker capacity)
+  - `/metrics` and `/metrics/summary` (restrict to internal scraper network + set `METRICS_AUTH_TOKEN` + `APP_ENV=production`)
 
-# 20-prompt held-out eval
-backend\.venv\Scripts\python.exe -u backend\evals\run_heldout_eval.py --prompts backend\evals\heldout_prompts_supabase.json --timeout 60 --output-md backend\evals\heldout_results_supabase_rerun.md
-```
+---
 
-### Historical Eval Results — Earlier MongoDB Version (`mongo_query`)
+## Validation Status (Disposable vs. Live)
 
-Kept intact for reference before the Supabase migration:
+| Validation Scope | Environment | Result |
+| --- | --- | --- |
+| Backend unit/integration suite | Offline / mocked | Passed (see latest `pytest` run) |
+| Frontend Vitest + RTL + `vite build` | jsdom / Vite 5 | Passed (`0` prod `npm audit` vulnerabilities) |
+| Migrations `001`–`006`, 15 RPCs, RLS, `SKIP LOCKED`, rollback | Disposable **PostgreSQL 17.12** | **Passed** |
+| Redis Lua scripts, gen invalidation, advisory lock fencing | Disposable **Redis 7.4.12** | **Passed** |
+| Compose runtime, volume isolation, restart persistence, `maintain_outbox.py` | Disposable local Compose (fake Ollama) | **Passed** |
+| Real-browser async UI (`13/13` single-user checks) | Chrome + disposable local stack (fake Ollama) | **Passed** |
+| Cross-account HTTP isolation (`alice` vs `bob`) | Live HTTP + disposable local stack | **Passed** (`8/8` `HTTP 404`) |
+| **Live Supabase** migrations `001`–`006` | Production DB | **Not yet applied** (manual-control gate) |
+| **Real `qwen2.5:3b` LLM** on Phase 1–9 async worker | Local Ollama | **Not yet run** (RAM constrained with Docker VM; Phase 0 evals below used real `qwen2.5:3b`) |
+| **Real-browser** cross-account isolation & switch race | Chrome | Not yet completed in Chrome (verified via HTTP + Vitest) |
 
-| Eval Suite | Prompt File | Result File | Passed | Rate | Avg / Task |
-| --- | --- | --- | --- | --- | --- |
-| 15-Prompt Dev (baseline, pre-fixes) | `backend/evals/prompts.json` | *(baseline)* | `13/15` | `86.7%` | `13.1s` |
-| 15-Prompt Dev (after fixes) | `backend/evals/prompts.json` | [results.md](backend/evals/results.md) | `15/15` | `100.0%` | `9.8s`–`13.0s` |
-| 20-Prompt Held-Out (single unedited run) | `backend/evals/heldout_prompts.json` | [heldout_results.md](backend/evals/heldout_results.md) | `17/20` | `85.0%` | `92.4s` (`26.2s` excl. 2 timeouts) |
+---
 
-### Model Selection
+## Historical Live Eval Results — `qwen2.5:3b` (Pre-Async Baseline)
 
-Measured hardware on this machine: **7.65 GB RAM** (`0.79 GB` free under normal dev load) and **NVIDIA GeForce RTX 2050 (4 GB VRAM)**. `qwen2.5:7b` (~4.7 GB) and `llama3.1:8b` (~4.9 GB) exceed VRAM and available RAM, so **`qwen2.5:3b`** (`1.9 GB`) is kept as the default. The model remains configurable via `OLLAMA_MODEL` in `.env`.
+Un-tuned single runs executed against live Supabase Postgres with `qwen2.5:3b`:
 
-### Remaining Small-Model Limits
+| Eval Suite | Run | Result File | Passed | Rate | Total Time | Avg / Task |
+| --- | --- | --- | --- | --- | --- | --- |
+| 15-Prompt Dev Eval | Initial | [results_supabase.md](backend/evals/results_supabase.md) | `13/15` | `86.7%` | `232.3s` | `15.5s` |
+| 20-Prompt Held-Out Eval | Initial | [heldout_results_supabase.md](backend/evals/heldout_results_supabase.md) | `17/20` | `85.0%` | `271.7s` | `13.6s` |
+| 15-Prompt Dev Eval | Rerun after fixes | [results_supabase_rerun.md](backend/evals/results_supabase_rerun.md) | `15/15` | **`100.0%`** | `177.5s` | `11.8s` |
+| 20-Prompt Held-Out Eval | Rerun after fixes | [heldout_results_supabase_rerun.md](backend/evals/heldout_results_supabase_rerun.md) | `6/20` | `30.0%` | `4374.3s` | `218.7s` (timeouts + network `ConnectError` on `#9–#20`) |
 
-- As shown in the Supabase eval runs above, `qwen2.5:3b` can still copy literal placeholder strings from prompts/examples (like `'<email_from_db_query_result>'`), fabricate a row after a tool error (`J123`), skip calling `email_draft` on unrecognised phrasings (`"put together an outreach message"`), or occasionally exceed a 60s timeout on multi-step turns.
-- Draft email bodies can contain placeholder text (such as `[insert dates here]` or `[Your Name]`), which is why human review at `approval_gate` remains mandatory.
+Legacy pre-Supabase MongoDB eval files remain in [backend/evals/results.md](backend/evals/results.md) and [backend/evals/heldout_results.md](backend/evals/heldout_results.md) for historical reference.
 
-## Limits and Known Issues
+---
 
-- **Saved local checkpoints:** LangGraph approvals persist in SQLite (`backend/data/checkpoints.sqlite`), surviving FastAPI restarts. If the `.sqlite` file is deleted while a task is `awaiting_approval`, resuming returns HTTP `409` asking the user to re-run the task.
-- **Synchronous execution per request:** `POST /tasks` and `POST /tasks/{id}/approve` wait for the local Ollama run to finish before returning, so the UI shows a working indicator rather than token-by-token streaming.
-- **Local vector store:** Policy/FAQ embeddings still live in `backend/data/vector_store.json` (not yet migrated to `pgvector`).
-- **Draft-only email:** There is intentionally no SMTP/email-sending integration.
-- **Auth & ownership:** All data-reading and approval endpoints require a verified Supabase Auth Bearer JWT and scope tasks by `user_id`. (Pre-existing legacy tasks created before auth was added have `user_id = NULL` and are not exposed to signed-in users.)
-- **Synthetic data only:** All seeded candidates use fake names and `@example.com` addresses.
+## Known Limitations
+
+- **Single-worker SQLite checkpoints:** `SingleInstanceLock` only coordinates processes sharing the same host/volume. Horizontal multi-worker scaling requires migrating checkpoints to PostgreSQL (`langgraph-checkpoint-postgres`).
+- **Local JSON vector store:** `backend/data/vector_store.json` is not yet migrated to `pgvector`.
+- **In-process metrics:** API and worker expose separate Prometheus endpoints (no bundled Prometheus/Grafana stack to fit 7.65 GB RAM hosts).
+- **Dev-only npm advisories:** 8 advisories exist strictly in `devDependencies` (`vite`, `vitest`, `jsdom` major bumps); production runtime (`npm audit --omit=dev`) reports `0`.
+- **Draft-only email & synthetic data:** No SMTP/email sending exists; seeded candidates use fake `@example.com` addresses.
