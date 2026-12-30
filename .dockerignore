@@ -1,0 +1,37 @@
+# VCS and editor state
+.git
+.gitignore
+.vscode
+.idea
+
+# Secrets and local environment
+.env
+.env.*
+!.env.example
+
+# Python caches and local venvs
+**/__pycache__
+**/*.py[cod]
+**/*.egg-info
+.pytest_cache
+**/.pytest_cache
+.venv
+**/.venv
+venv
+**/venv
+
+# Frontend (not needed in API/worker images)
+frontend
+node_modules
+**/node_modules
+
+# Local SQLite checkpoints and locks (worker uses a named volume)
+backend/data/checkpoints.sqlite*
+**/*.sqlite
+**/*.sqlite-shm
+**/*.sqlite-wal
+**/*.sqlite.lock
+
+# Eval outputs and docs
+backend/evals
+*.md

@@ -1,0 +1,52 @@
+# Isolated local-db override for Docker Compose.
+# Clears env_file so api and worker CANNOT accidentally inherit live Supabase credentials from .env.
+#
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.local-db.yml --profile local-db up --build
+#
+# Note: PostgREST alone does not provide Supabase Auth (/auth/v1). For full login flows against
+# local Postgres, point SUPABASE_URL at your local Supabase CLI / auth gateway (e.g. GoTrue).
+
+services:
+  api:
+    env_file: !reset []
+    environment:
+      APP_ENV: development
+      SUPABASE_URL: ${LOCAL_SUPABASE_URL:-http://postgrest:3000}
+      SUPABASE_SECRET_KEY: ${LOCAL_SUPABASE_SECRET_KEY:-local-dev-service-role-placeholder}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:3b}
+      OLLAMA_EMBED_MODEL: ${OLLAMA_EMBED_MODEL:-nomic-embed-text}
+      API_ENABLE_CHECKPOINTER: "false"
+      API_USE_ATOMIC_RPCS: ${API_USE_ATOMIC_RPCS:-false}
+      REDIS_ENABLED: ${REDIS_ENABLED:-false}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      CORS_ORIGINS: ${LOCAL_CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      METRICS_AUTH_TOKEN: ${METRICS_AUTH_TOKEN:-}
+      METRICS_REQUIRE_AUTH: ${METRICS_REQUIRE_AUTH:-false}
+    depends_on:
+      postgrest:
+        condition: service_started
+
+  worker:
+    env_file: !reset []
+    environment:
+      APP_ENV: development
+      SUPABASE_URL: ${LOCAL_SUPABASE_URL:-http://postgrest:3000}
+      SUPABASE_SECRET_KEY: ${LOCAL_SUPABASE_SECRET_KEY:-local-dev-service-role-placeholder}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:3b}
+      OLLAMA_EMBED_MODEL: ${OLLAMA_EMBED_MODEL:-nomic-embed-text}
+      CHECKPOINT_DB_PATH: /data/checkpoints.sqlite
+      WORKER_HEALTH_HOST: "127.0.0.1"
+      WORKER_HEALTH_PORT: "8001"
+      WORKER_STALE_LOOP_SECONDS: ${WORKER_STALE_LOOP_SECONDS:-120}
+      REDIS_ENABLED: ${REDIS_ENABLED:-false}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+    depends_on:
+      postgrest:
+        condition: service_started
