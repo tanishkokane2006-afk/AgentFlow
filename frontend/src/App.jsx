@@ -1,18 +1,36 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   approveTask,
+  cancelTask,
   clearStoredToken,
   createTask,
   getHealth,
   getMe,
   getStoredToken,
   getTask,
-  listTasks,
+  listTasksPage,
   loginUser,
   rejectTask,
+  retryTask,
   setStoredToken,
   signupUser,
 } from "./api.js";
+import { StatusBadge } from "./components/StatusBadge.jsx";
+import { SystemStatusPopover } from "./components/SystemStatusPopover.jsx";
+import { TaskActionBar } from "./components/TaskActionBar.jsx";
+import { TaskAuditPanel } from "./components/TaskAuditPanel.jsx";
+import { usePagedResource } from "./hooks/usePagedResource.js";
+import { useTaskPolling } from "./hooks/useTaskPolling.js";
+import {
+  ACTIVE_STATUSES,
+  FILTER_OPTIONS,
+  STATUS_LABELS,
+  generateIdempotencyKey,
+  isActiveStatus,
+  isNewerOrEqualTask,
+  isResumingApproval,
+  isRetryBlockedByApproval,
+} from "./taskConstants.js";
 import {
   IconCheck,
   IconChevron,
@@ -60,27 +78,6 @@ const PIPELINE_NODES = [
   { id: "tools", label: "Tools" },
   { id: "approval_gate", label: "Approval" },
   { id: "respond", label: "Respond" },
-];
-
-const STATUS_LABELS = {
-  pending: "Checking",
-  running: "Running",
-  awaiting_approval: "Needs Approval",
-  completed: "Completed",
-  rejected: "Discarded",
-  failed: "Failed",
-  ok: "OK",
-  error: "Error",
-  degraded: "Degraded",
-  pending_approval: "Waiting",
-  approved: "Approved",
-};
-
-const FILTER_OPTIONS = [
-  { id: "all", label: "All" },
-  { id: "awaiting_approval", label: "Waiting" },
-  { id: "completed", label: "Done" },
-  { id: "failed", label: "Issues" },
 ];
 
 function makeSessionId() {
@@ -389,15 +386,6 @@ function FormattedResult({ text }) {
   return <div className="formatted-result">{blocks}</div>;
 }
 
-function StatusBadge({ status, pulse = false }) {
-  return (
-    <span className={`badge badge-${status || "pending"}`}>
-      <span className={`status-dot ${pulse ? "pulse" : ""}`} />
-      <span>{STATUS_LABELS[status] || status}</span>
-    </span>
-  );
-}
-
 function CopyButton({ value, label = "Copy", onCopied, className = "" }) {
   const [copied, setCopied] = useState(false);
 
@@ -496,14 +484,13 @@ export default function App() {
   const [health, setHealth] = useState(null);
   const [healthLoading, setHealthLoading] = useState(false);
   const [statusOpen, setStatusOpen] = useState(false);
-  const [tasks, setTasks] = useState([]);
-  const [tasksLoading, setTasksLoading] = useState(false);
   const [selectedTask, setSelectedTask] = useState(null);
   const [prompt, setPrompt] = useState("");
   const [sessionId, setSessionId] = useState(() => makeSessionId());
   const [reviewNote, setReviewNote] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [deciding, setDeciding] = useState(false);
+  const [busyAction, setBusyAction] = useState(null);
   const [errorBanner, setErrorBanner] = useState("");
   const [toast, setToast] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
@@ -516,6 +503,138 @@ export default function App() {
   const textareaRef = useRef(null);
   const toastTimerRef = useRef(null);
   const statusMenuRef = useRef(null);
+  const authEpochRef = useRef(0);
+  const selectSeqRef = useRef(0);
+  const forceNoCacheRef = useRef(false);
+  const submitIdemRef = useRef({ prompt: "", key: null });
+  const decisionIdemRef = useRef({ taskId: null, decision: null, key: null });
+  const activeApiStatusRef = useRef(null);
+
+  const selectedFilterMeta = useMemo(
+    () => FILTER_OPTIONS.find((f) => f.id === statusFilter) || FILTER_OPTIONS[0],
+    [statusFilter]
+  );
+  const activeApiStatus = selectedFilterMeta.apiStatus || null;
+  activeApiStatusRef.current = activeApiStatus;
+  const isClientMultiStatusFilter = statusFilter === "active" || statusFilter === "issues";
+
+  const handleLogout = useCallback((notice = "") => {
+    authEpochRef.current += 1;
+    selectSeqRef.current += 1;
+    forceNoCacheRef.current = false;
+    submitIdemRef.current = { prompt: "", key: null };
+    decisionIdemRef.current = { taskId: null, decision: null, key: null };
+    clearStoredToken();
+    setUser(null);
+    setSelectedTask(null);
+    setStatusOpen(false);
+    setDrawerOpen(false);
+    setBusyAction(null);
+    setDeciding(false);
+    setSubmitting(false);
+    setAuthNotice(notice);
+    taskPageRef.current?.reset();
+  }, []);
+
+  const handleAuthExpired = useCallback(() => {
+    handleLogout("Your session expired. Please sign in again.");
+  }, [handleLogout]);
+
+  const taskPage = usePagedResource(
+    ({ limit, cursor, signal }) =>
+      listTasksPage({ limit, status: activeApiStatusRef.current, cursor, signal }),
+    { limit: 30, onAuthError: handleAuthExpired }
+  );
+  const taskPageRef = useRef(taskPage);
+  taskPageRef.current = taskPage;
+
+  const tasks = taskPage.items;
+  const tasksLoading = taskPage.loading;
+
+  const prevFilterRef = useRef(statusFilter);
+  useEffect(() => {
+    if (!user) return;
+    if (prevFilterRef.current !== statusFilter) {
+      prevFilterRef.current = statusFilter;
+      taskPageRef.current.reset();
+      taskPageRef.current.loadFirst({ silent: false });
+    }
+  }, [user, statusFilter]);
+
+  const handleFilterChange = useCallback((nextFilterId) => {
+    setStatusFilter(nextFilterId);
+  }, []);
+
+  const refreshTasks = useCallback(({ silent = false } = {}) => {
+    return taskPageRef.current.loadFirst({ silent });
+  }, []);
+
+  const applyTaskUpdate = useCallback((incoming) => {
+    if (!incoming) return;
+    setSelectedTask((prev) => (isNewerOrEqualTask(prev, incoming) ? incoming : prev));
+    taskPageRef.current.setItems((prev) =>
+      prev.map((item) =>
+        item.task_id === incoming.task_id
+          ? {
+              ...item,
+              status: incoming.status,
+              step_count: Number(incoming.step_count || 0),
+              attempt_count: Number(incoming.attempt_count || 0),
+              has_pending_draft: Boolean(
+                incoming.pending_draft && incoming.status === "awaiting_approval"
+              ),
+              updated_at: incoming.updated_at || item.updated_at,
+            }
+          : item
+      )
+    );
+  }, []);
+
+  const handleTaskNotFound = useCallback(() => {
+    setErrorBanner("Task not found or you do not have access.");
+    setSelectedTask(null);
+  }, []);
+
+  const {
+    isPolling,
+    pollingPaused,
+    pollError,
+    resumePolling,
+    refreshNow,
+  } = useTaskPolling({
+    task: selectedTask,
+    enabled: Boolean(user),
+    forceNoCacheRef,
+    onTaskUpdate: (fresh) => {
+      applyTaskUpdate(fresh);
+      if ((fresh?.tool_calls?.length || 0) > 0) {
+        setExpandedTools((prev) => {
+          if (Object.keys(prev).length > 0) return prev;
+          const next = {};
+          fresh.tool_calls.forEach((tc, i) => {
+            next[tc.call_id] = i === 0;
+          });
+          return next;
+        });
+      }
+    },
+    onStatusChange: (fresh) => {
+      refreshTasks({ silent: true });
+      if (fresh.status === "awaiting_approval") {
+        showToast("Draft ready for approval");
+      } else if (fresh.status === "completed") {
+        showToast("Task completed");
+      } else if (fresh.status === "rejected") {
+        showToast("Draft discarded");
+      } else if (fresh.status === "failed") {
+        showToast("Task failed");
+      } else if (fresh.status === "cancelled") {
+        showToast("Task cancelled");
+      }
+    },
+    onAuthError: handleAuthExpired,
+    onNotFound: handleTaskNotFound,
+  });
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -558,28 +677,9 @@ export default function App() {
       const h = await getHealth();
       setHealth(h);
     } catch {
-      setHealth({ status: "error", database: "error", ollama: "error" });
+      setHealth({ status: "error", database: "error", ollama: "error", redis: "disabled" });
     } finally {
       setHealthLoading(false);
-    }
-  }
-
-  async function refreshTasks() {
-    setTasksLoading(true);
-    try {
-      const list = await listTasks(50);
-      setTasks(list);
-    } catch (err) {
-      if (err.status === 401) {
-        clearStoredToken();
-        setUser(null);
-        setTasks([]);
-        setSelectedTask(null);
-      } else {
-        setErrorBanner(err.message);
-      }
-    } finally {
-      setTasksLoading(false);
     }
   }
 
@@ -590,26 +690,51 @@ export default function App() {
       setAuthReady(true);
       return;
     }
+    const epoch = authEpochRef.current;
     getMe()
       .then((me) => {
+        if (epoch !== authEpochRef.current) return null;
         setUser(me);
         return refreshTasks();
       })
       .catch(() => {
+        if (epoch !== authEpochRef.current) return;
         clearStoredToken();
         setUser(null);
       })
-      .finally(() => setAuthReady(true));
-  }, []);
+      .finally(() => {
+        if (epoch === authEpochRef.current) setAuthReady(true);
+      });
+  }, [refreshTasks]);
+
+  // Background refresh for active tasks in sidebar (other than the selected task).
+  const hasOtherActiveTask = useMemo(
+    () =>
+      tasks.some(
+        (t) => ACTIVE_STATUSES.has(t.status) && t.task_id !== selectedTask?.task_id
+      ),
+    [tasks, selectedTask?.task_id]
+  );
+
+  useEffect(() => {
+    if (!user || !hasOtherActiveTask) return undefined;
+    const id = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      refreshTasks({ silent: true });
+    }, 10000);
+    return () => clearInterval(id);
+  }, [user, hasOtherActiveTask, refreshTasks]);
 
   async function handleAuthSubmit(e) {
     e.preventDefault();
     setAuthError("");
     setAuthNotice("");
     setAuthBusy(true);
+    const epochAtSubmit = ++authEpochRef.current;
     try {
       const fn = authMode === "login" ? loginUser : signupUser;
       const res = await fn(authEmail.trim(), authPassword);
+      if (epochAtSubmit !== authEpochRef.current) return;
       if (res.access_token && res.user) {
         setStoredToken(res.access_token);
         setUser(res.user);
@@ -621,19 +746,11 @@ export default function App() {
         setAuthMode("login");
       }
     } catch (err) {
+      if (epochAtSubmit !== authEpochRef.current) return;
       setAuthError(err.message);
     } finally {
-      setAuthBusy(false);
+      if (epochAtSubmit === authEpochRef.current) setAuthBusy(false);
     }
-  }
-
-  function handleLogout() {
-    clearStoredToken();
-    setUser(null);
-    setTasks([]);
-    setSelectedTask(null);
-    setStatusOpen(false);
-    setDrawerOpen(false);
   }
 
   function resetToolExpansion(task) {
@@ -661,13 +778,19 @@ export default function App() {
     setDrawerOpen(false);
     setDetailsOpen(false);
     setDetailsTab("trace");
+    const epoch = authEpochRef.current;
+    const seq = ++selectSeqRef.current;
     try {
       const full = await getTask(taskId);
+      if (epoch !== authEpochRef.current || seq !== selectSeqRef.current) return;
       setSelectedTask(full);
       resetToolExpansion(full);
     } catch (err) {
+      if (epoch !== authEpochRef.current || seq !== selectSeqRef.current) return;
       if (err.status === 401) {
-        handleLogout();
+        handleAuthExpired();
+      } else if (err.status === 404) {
+        setErrorBanner("Task not found or you do not have access.");
       } else {
         setErrorBanner(err.message);
       }
@@ -690,27 +813,45 @@ export default function App() {
     setSubmitting(true);
     setReviewNote("");
     setDetailsOpen(false);
+    setDetailsTab("trace");
+
+    if (submitIdemRef.current.prompt !== trimmed || !submitIdemRef.current.key) {
+      submitIdemRef.current = { prompt: trimmed, key: generateIdempotencyKey() };
+    }
+    const idemKey = submitIdemRef.current.key;
+    const epoch = authEpochRef.current;
+    let replayed = false;
+
     try {
-      const created = await createTask(trimmed, sessionId);
+      const created = await createTask(trimmed, sessionId, {
+        idempotencyKey: idemKey,
+        onReplay: (flag) => {
+          replayed = flag;
+        },
+      });
+      if (epoch !== authEpochRef.current) return;
+      submitIdemRef.current = { prompt: "", key: null };
+      forceNoCacheRef.current = true;
       setSelectedTask(created);
       resetToolExpansion(created);
       setPrompt("");
-      await refreshTasks();
-      showToast(
-        created.status === "awaiting_approval"
-          ? "Draft ready for approval"
-          : created.status === "failed"
-            ? "Task stopped with an error"
-            : "Done"
-      );
+      await refreshTasks({ silent: true });
+      if (replayed) {
+        showToast("Existing task loaded (duplicate prevented)");
+      } else if (isActiveStatus(created.status)) {
+        showToast("Task queued — waiting for worker");
+      } else if (created.status === "awaiting_approval") {
+        showToast("Draft ready for approval");
+      }
     } catch (err) {
+      if (epoch !== authEpochRef.current) return;
       if (err.status === 401) {
-        handleLogout();
+        handleAuthExpired();
       } else {
         setErrorBanner(err.message);
       }
     } finally {
-      setSubmitting(false);
+      if (epoch === authEpochRef.current) setSubmitting(false);
     }
   }
 
@@ -724,22 +865,121 @@ export default function App() {
     if (!selectedTask) return;
     setErrorBanner("");
     setDeciding(true);
+    const taskId = selectedTask.task_id;
+    const epoch = authEpochRef.current;
+
+    if (
+      decisionIdemRef.current.taskId !== taskId ||
+      decisionIdemRef.current.decision !== decision ||
+      !decisionIdemRef.current.key
+    ) {
+      decisionIdemRef.current = {
+        taskId,
+        decision,
+        key: generateIdempotencyKey(),
+      };
+    }
+    const idemKey = decisionIdemRef.current.key;
+    let replayed = false;
+
     try {
       const fn = decision === "approve" ? approveTask : rejectTask;
-      const updated = await fn(selectedTask.task_id, reviewNote.trim());
-      setSelectedTask(updated);
+      const updated = await fn(taskId, reviewNote.trim(), {
+        idempotencyKey: idemKey,
+        onReplay: (flag) => {
+          replayed = flag;
+        },
+      });
+      if (epoch !== authEpochRef.current) return;
+      decisionIdemRef.current = { taskId: null, decision: null, key: null };
+      forceNoCacheRef.current = true;
+      applyTaskUpdate(updated);
       resetToolExpansion(updated);
       setReviewNote("");
-      await refreshTasks();
-      showToast(decision === "approve" ? "Draft approved (not sent)" : "Draft discarded");
+      await refreshTasks({ silent: true });
+      if (replayed) {
+        showToast("Decision already recorded");
+      } else if (isActiveStatus(updated.status)) {
+        showToast(
+          decision === "approve"
+            ? "Approval queued — resuming workflow"
+            : "Rejection queued — updating draft"
+        );
+      } else if (updated.status === "completed") {
+        showToast("Draft approved (not sent)");
+      } else if (updated.status === "rejected") {
+        showToast("Draft discarded");
+      }
     } catch (err) {
+      if (epoch !== authEpochRef.current) return;
       if (err.status === 401) {
-        handleLogout();
+        handleAuthExpired();
+      } else if (err.status === 409) {
+        setErrorBanner(err.message);
+        await refreshNow({ noCache: true });
       } else {
         setErrorBanner(err.message);
       }
     } finally {
-      setDeciding(false);
+      if (epoch === authEpochRef.current) setDeciding(false);
+    }
+  }
+
+  async function handleCancelTask() {
+    if (!selectedTask) return;
+    setErrorBanner("");
+    setBusyAction("cancel");
+    const epoch = authEpochRef.current;
+    try {
+      const updated = await cancelTask(selectedTask.task_id);
+      if (epoch !== authEpochRef.current) return;
+      forceNoCacheRef.current = true;
+      applyTaskUpdate(updated);
+      await refreshTasks({ silent: true });
+      showToast("Task cancelled");
+    } catch (err) {
+      if (epoch !== authEpochRef.current) return;
+      if (err.status === 401) {
+        handleAuthExpired();
+      } else if (err.status === 409) {
+        setErrorBanner(err.message);
+        await refreshNow({ noCache: true });
+      } else if (err.status === 404) {
+        handleTaskNotFound();
+      } else {
+        setErrorBanner(err.message);
+      }
+    } finally {
+      if (epoch === authEpochRef.current) setBusyAction(null);
+    }
+  }
+
+  async function handleRetryTask() {
+    if (!selectedTask) return;
+    setErrorBanner("");
+    setBusyAction("retry");
+    const epoch = authEpochRef.current;
+    try {
+      const updated = await retryTask(selectedTask.task_id);
+      if (epoch !== authEpochRef.current) return;
+      forceNoCacheRef.current = true;
+      applyTaskUpdate(updated);
+      await refreshTasks({ silent: true });
+      showToast("Retry queued for worker");
+    } catch (err) {
+      if (epoch !== authEpochRef.current) return;
+      if (err.status === 401) {
+        handleAuthExpired();
+      } else if (err.status === 409) {
+        setErrorBanner(err.message);
+        await refreshNow({ noCache: true });
+      } else if (err.status === 404) {
+        handleTaskNotFound();
+      } else {
+        setErrorBanner(err.message);
+      }
+    } finally {
+      if (epoch === authEpochRef.current) setBusyAction(null);
     }
   }
 
@@ -751,8 +991,12 @@ export default function App() {
   const filteredTasks = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return tasks.filter((t) => {
-      if (statusFilter === "failed") {
-        if (t.status !== "failed" && t.status !== "rejected") return false;
+      if (statusFilter === "active") {
+        if (!ACTIVE_STATUSES.has(t.status)) return false;
+      } else if (statusFilter === "issues") {
+        if (t.status !== "failed" && t.status !== "rejected" && t.status !== "cancelled") {
+          return false;
+        }
       } else if (statusFilter !== "all" && t.status !== statusFilter) {
         return false;
       }
@@ -909,45 +1153,13 @@ export default function App() {
             </button>
 
             {statusOpen && (
-              <div className="status-popover" role="dialog" aria-label="System status">
-                <div className="popover-header">
-                  <span>System Status</span>
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-xs btn-with-icon"
-                    onClick={refreshHealth}
-                    disabled={healthLoading}
-                  >
-                    <IconRefresh className={healthLoading ? "spin" : ""} width={12} height={12} />
-                    <span>Refresh</span>
-                  </button>
-                </div>
-                <div className="popover-row">
-                  <span>Backend API</span>
-                  <StatusBadge status={health?.status || "pending"} />
-                </div>
-                <div className="popover-row">
-                  <span>Supabase DB</span>
-                  <StatusBadge status={health?.database || "pending"} />
-                </div>
-                <div className="popover-row">
-                  <span>Local LLM (Ollama)</span>
-                  <StatusBadge status={health?.ollama || "pending"} />
-                </div>
-                {health?.ollama_model && (
-                  <div className="popover-row">
-                    <span>Model</span>
-                    <code className="mono tiny">{health.ollama_model}</code>
-                  </div>
-                )}
-                <div className="popover-divider" />
-                <div className="popover-row">
-                  <span className="muted tiny break-any">{user.email}</span>
-                  <button type="button" className="btn btn-ghost btn-xs" onClick={handleLogout}>
-                    Sign out
-                  </button>
-                </div>
-              </div>
+              <SystemStatusPopover
+                health={health}
+                healthLoading={healthLoading}
+                userEmail={user.email}
+                onRefresh={refreshHealth}
+                onLogout={() => handleLogout("")}
+              />
             )}
           </div>
 
@@ -1029,7 +1241,7 @@ export default function App() {
             </div>
           )}
 
-          {tasks.length > 0 && (
+          {(tasks.length > 0 || statusFilter !== "all" || taskPage.loading) && (
             <div className="filter-pills" role="tablist" aria-label="Filter history">
               {FILTER_OPTIONS.map((opt) => (
                 <button
@@ -1038,12 +1250,21 @@ export default function App() {
                   role="tab"
                   aria-selected={statusFilter === opt.id}
                   className={`filter-pill ${statusFilter === opt.id ? "active" : ""}`}
-                  onClick={() => setStatusFilter(opt.id)}
+                  onClick={() => handleFilterChange(opt.id)}
                 >
                   {opt.label}
                 </button>
               ))}
             </div>
+          )}
+
+          {(isClientMultiStatusFilter || (searchQuery.trim() && taskPage.hasMore)) && (
+            <p className="muted tiny sidebar-filter-note" role="note">
+              {isClientMultiStatusFilter
+                ? `Filtering loaded tasks only (${selectedFilterMeta.label} spans multiple statuses).`
+                : "Searching loaded tasks only."}
+              {taskPage.hasMore ? " Load more to include older items." : ""}
+            </p>
           )}
 
           <div className="sidebar-scroll">
@@ -1077,6 +1298,21 @@ export default function App() {
                   );
                 })}
               </ul>
+            )}
+            {taskPage.hasMore && (
+              <div className="sidebar-load-more">
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-xs"
+                  onClick={taskPage.loadMore}
+                  disabled={taskPage.loadingMore}
+                >
+                  {taskPage.loadingMore ? "Loading..." : "Load more"}
+                </button>
+              </div>
+            )}
+            {taskPage.error && (
+              <p className="muted tiny sidebar-error">{taskPage.error}</p>
             )}
           </div>
         </aside>
@@ -1188,9 +1424,64 @@ export default function App() {
                       <span className="assistant-name">AgentFlow</span>
                       <StatusBadge
                         status={selectedTask.status}
-                        pulse={selectedTask.status === "awaiting_approval"}
+                        pulse={
+                          selectedTask.status === "awaiting_approval" ||
+                          isActiveStatus(selectedTask.status)
+                        }
+                      />
+                      <TaskActionBar
+                        task={selectedTask}
+                        busyAction={busyAction}
+                        polling={isPolling}
+                        pollingPaused={pollingPaused}
+                        onCancel={handleCancelTask}
+                        onRetry={handleRetryTask}
+                        onRefresh={() => refreshNow({ noCache: true })}
+                        onResumePolling={resumePolling}
+                        onStartNew={handleNewTask}
                       />
                     </div>
+
+                    {isActiveStatus(selectedTask.status) && (
+                      <div className="card async-status-card" role="status" aria-live="polite">
+                        <div className="spinner" />
+                        <div className="running-copy">
+                          <strong>
+                            {isResumingApproval(selectedTask)
+                              ? `Approval decision (${selectedTask.pending_decision}) recorded — resuming workflow...`
+                              : selectedTask.status === "queued"
+                                ? "Task queued — waiting for background worker..."
+                                : selectedTask.status === "retrying"
+                                  ? `Retrying task (attempt ${selectedTask.attempt_count || 0}/${selectedTask.max_attempts || 3})...`
+                                  : selectedTask.status === "running"
+                                    ? `Running on worker${selectedTask.attempt_count ? ` (attempt ${selectedTask.attempt_count}/${selectedTask.max_attempts || 3})` : ""}...`
+                                    : "Submitting task..."}
+                          </strong>
+                          <p className="muted tiny">
+                            {selectedTask.next_retry_at && selectedTask.status === "retrying"
+                              ? `Next automatic retry around ${formatTime(selectedTask.next_retry_at)}.`
+                              : "Status updates automatically. You can safely cancel or switch tasks."}
+                          </p>
+                          {pollError && (
+                            <p className="poll-error-text tiny">
+                              {pollError}
+                              {pollingPaused ? " Polling paused after repeated errors." : ""}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    {isRetryBlockedByApproval(selectedTask) && (
+                      <div className="card async-notice-card">
+                        <strong>Cannot retry this cancelled approval task</strong>
+                        <p className="muted tiny">
+                          An approval decision ({selectedTask.pending_decision}) was already recorded
+                          before cancellation. Submit a new task instead so an old decision is not
+                          silently resumed.
+                        </p>
+                      </div>
+                    )}
 
                     {selectedTask.status === "awaiting_approval" && selectedTask.pending_draft && (
                       <div className="card approval-card">
@@ -1243,6 +1534,15 @@ export default function App() {
                       <div className="card error-card">
                         <h3>Could not complete task</h3>
                         <p className="break-any">{selectedTask.error}</p>
+                        {(selectedTask.failure_type || selectedTask.attempt_count > 0) && (
+                          <p className="muted tiny">
+                            {selectedTask.failure_type ? `Failure type: ${selectedTask.failure_type}` : ""}
+                            {selectedTask.failure_type && selectedTask.attempt_count > 0 ? " · " : ""}
+                            {selectedTask.attempt_count > 0
+                              ? `Attempts: ${selectedTask.attempt_count}/${selectedTask.max_attempts || 3}`
+                              : ""}
+                          </p>
+                        )}
                       </div>
                     )}
 
@@ -1325,6 +1625,33 @@ export default function App() {
                             onClick={() => setDetailsTab("tools")}
                           >
                             Tool Calls ({toolCount})
+                          </button>
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={detailsTab === "events"}
+                            className={`tab-btn ${detailsTab === "events" ? "active" : ""}`}
+                            onClick={() => setDetailsTab("events")}
+                          >
+                            Events
+                          </button>
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={detailsTab === "logs"}
+                            className={`tab-btn ${detailsTab === "logs" ? "active" : ""}`}
+                            onClick={() => setDetailsTab("logs")}
+                          >
+                            Logs
+                          </button>
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={detailsTab === "retries"}
+                            className={`tab-btn ${detailsTab === "retries" ? "active" : ""}`}
+                            onClick={() => setDetailsTab("retries")}
+                          >
+                            Retries
                           </button>
                         </div>
 
@@ -1414,6 +1741,18 @@ export default function App() {
                               <p className="muted tiny">No tools were called for this task.</p>
                             )}
                           </div>
+                        )}
+
+                        {(detailsTab === "events" ||
+                          detailsTab === "logs" ||
+                          detailsTab === "retries") && (
+                          <TaskAuditPanel
+                            taskId={selectedTask.task_id}
+                            taskStatus={selectedTask.status}
+                            activeTab={detailsTab}
+                            onAuthError={handleAuthExpired}
+                            onNotFound={handleTaskNotFound}
+                          />
                         )}
                       </div>
                     )}

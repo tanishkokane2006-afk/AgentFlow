@@ -1986,3 +1986,132 @@ textarea:focus {
     text-align: center;
   }
 }
+
+
+/* ---------- Phase 9: Async Statuses, Actions & Audit Tabs ---------- */
+
+.badge-queued,
+.mini-queued {
+  color: var(--indigo);
+}
+
+.badge-queued {
+  background: var(--indigo-soft);
+}
+
+.badge-retrying,
+.mini-retrying {
+  color: var(--warning);
+}
+
+.badge-retrying {
+  background: var(--warning-bg);
+}
+
+.badge-cancelled,
+.badge-disabled,
+.mini-cancelled {
+  color: var(--muted);
+}
+
+.badge-cancelled,
+.badge-disabled {
+  background: var(--surface-hover);
+}
+
+.task-action-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  flex-wrap: wrap;
+}
+
+.async-status-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 14px 16px;
+  border-color: color-mix(in srgb, var(--primary) 26%, var(--border));
+  background: color-mix(in srgb, var(--primary-soft) 55%, var(--surface));
+}
+
+.async-notice-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 14px;
+  border-color: var(--warning-border);
+  background: var(--warning-surface);
+  font-size: 0.85rem;
+}
+
+.poll-error-text {
+  color: var(--danger);
+  margin: 4px 0 0;
+}
+
+.sidebar-load-more,
+.audit-load-more {
+  display: flex;
+  justify-content: center;
+  padding: 10px 4px 4px;
+}
+
+.sidebar-error {
+  padding: 4px 8px;
+  color: var(--danger);
+}
+
+.audit-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 8px;
+}
+
+.audit-error {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--danger-border);
+  background: var(--danger-surface);
+  color: var(--danger);
+}
+
+.audit-level {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  background: var(--surface-hover);
+  color: var(--text-secondary);
+}
+
+.audit-level.level-info {
+  background: var(--info-bg);
+  color: var(--info);
+}
+
+.audit-level.level-warning {
+  background: var(--warning-bg);
+  color: var(--warning);
+}
+
+.audit-level.level-error {
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+
+.sidebar-filter-note {
+  margin: 0;
+  padding: 0 4px 6px;
+  font-size: 0.7rem;
+  line-height: 1.3;
+}
