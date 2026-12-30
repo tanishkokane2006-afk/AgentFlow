@@ -1,6 +1,8 @@
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import socket
+import uuid
 
 from dotenv import load_dotenv
 
@@ -28,6 +30,13 @@ def _get_float(name: str, default: float) -> float:
         return default
 
 
+def _get_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
 def _get_list(name: str, default: list[str]) -> list[str]:
     raw = os.getenv(name)
     if not raw or not raw.strip():
@@ -50,7 +59,35 @@ class Settings:
     rest_api_timeout_seconds: float
     api_host: str
     api_port: int
+    api_enable_checkpointer: bool
+    api_use_atomic_rpcs: bool
     cors_origins: list[str]
+    worker_id: str
+    worker_poll_interval_seconds: float
+    worker_lease_seconds: int
+    worker_heartbeat_interval_seconds: float
+    worker_task_timeout_seconds: float
+    worker_shutdown_grace_seconds: float
+    worker_drain_seconds: float
+    worker_retry_base_seconds: float
+    worker_retry_max_seconds: float
+    worker_max_attempts: int
+    redis_enabled: bool
+    redis_url: str
+    redis_cache_ttl_active_seconds: int
+    redis_cache_ttl_terminal_seconds: int
+    redis_connect_timeout_seconds: float
+    redis_socket_timeout_seconds: float
+    redis_circuit_breaker_threshold: int
+    redis_circuit_breaker_cooldown_seconds: float
+    log_level: str
+    log_format: str
+    app_env: str
+    metrics_auth_token: str
+    metrics_require_auth: bool
+    worker_health_host: str
+    worker_health_port: int
+    worker_stale_loop_seconds: float
 
 
 def get_settings() -> Settings:
@@ -102,10 +139,43 @@ def get_settings() -> Settings:
         rest_api_timeout_seconds=min(max(_get_float("REST_API_TIMEOUT_SECONDS", 5.0), 1.0), 15.0),
         api_host=os.getenv("API_HOST", "").strip() or "127.0.0.1",
         api_port=_get_int("API_PORT", 8000),
+        api_enable_checkpointer=_get_bool("API_ENABLE_CHECKPOINTER", False),
+        api_use_atomic_rpcs=_get_bool("API_USE_ATOMIC_RPCS", False),
         cors_origins=_get_list(
             "CORS_ORIGINS",
             ["http://localhost:5173", "http://127.0.0.1:5173"],
         ),
+        worker_id=os.getenv("WORKER_ID", "").strip()
+        or f"worker-{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:6]}",
+        worker_poll_interval_seconds=max(_get_float("WORKER_POLL_INTERVAL_SECONDS", 2.0), 0.1),
+        worker_lease_seconds=min(max(_get_int("WORKER_LEASE_SECONDS", 60), 10), 600),
+        worker_heartbeat_interval_seconds=max(
+            _get_float("WORKER_HEARTBEAT_INTERVAL_SECONDS", 15.0), 1.0
+        ),
+        worker_task_timeout_seconds=max(_get_float("WORKER_TASK_TIMEOUT_SECONDS", 120.0), 1.0),
+        worker_shutdown_grace_seconds=max(_get_float("WORKER_SHUTDOWN_GRACE_SECONDS", 30.0), 0.5),
+        worker_drain_seconds=max(_get_float("WORKER_DRAIN_SECONDS", 10.0), 0.2),
+        worker_retry_base_seconds=max(_get_float("WORKER_RETRY_BASE_SECONDS", 5.0), 0.5),
+        worker_retry_max_seconds=max(_get_float("WORKER_RETRY_MAX_SECONDS", 300.0), 1.0),
+        worker_max_attempts=max(_get_int("WORKER_MAX_ATTEMPTS", 3), 1),
+        redis_enabled=_get_bool("REDIS_ENABLED", False),
+        redis_url=os.getenv("REDIS_URL", "").strip(),
+        redis_cache_ttl_active_seconds=max(_get_int("REDIS_CACHE_TTL_ACTIVE_SECONDS", 15), 1),
+        redis_cache_ttl_terminal_seconds=max(_get_int("REDIS_CACHE_TTL_TERMINAL_SECONDS", 300), 1),
+        redis_connect_timeout_seconds=max(_get_float("REDIS_CONNECT_TIMEOUT_SECONDS", 0.5), 0.1),
+        redis_socket_timeout_seconds=max(_get_float("REDIS_SOCKET_TIMEOUT_SECONDS", 0.5), 0.1),
+        redis_circuit_breaker_threshold=max(_get_int("REDIS_CIRCUIT_BREAKER_THRESHOLD", 3), 1),
+        redis_circuit_breaker_cooldown_seconds=max(
+            _get_float("REDIS_CIRCUIT_BREAKER_COOLDOWN_SECONDS", 15.0), 1.0
+        ),
+        log_level=os.getenv("LOG_LEVEL", "").strip().upper() or "INFO",
+        log_format=os.getenv("LOG_FORMAT", "").strip().lower() or "text",
+        app_env=os.getenv("APP_ENV", "").strip().lower() or "development",
+        metrics_auth_token=os.getenv("METRICS_AUTH_TOKEN", "").strip(),
+        metrics_require_auth=_get_bool("METRICS_REQUIRE_AUTH", False),
+        worker_health_host=os.getenv("WORKER_HEALTH_HOST", "").strip() or "127.0.0.1",
+        worker_health_port=max(_get_int("WORKER_HEALTH_PORT", 0), 0),
+        worker_stale_loop_seconds=max(_get_float("WORKER_STALE_LOOP_SECONDS", 180.0), 5.0),
     )
 
 

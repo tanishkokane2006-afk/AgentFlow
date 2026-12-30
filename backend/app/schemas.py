@@ -5,11 +5,14 @@ from pydantic import BaseModel, Field, field_validator
 
 TaskStatus = Literal[
     "pending",
+    "queued",
     "running",
     "awaiting_approval",
     "completed",
     "rejected",
     "failed",
+    "retrying",
+    "cancelled",
 ]
 
 DraftStatus = Literal["pending_approval", "approved", "rejected"]
@@ -21,6 +24,11 @@ class TaskCreateRequest(BaseModel):
         default=None,
         max_length=100,
         description="Optional session id for conversation memory across tasks",
+    )
+    idempotency_key: str | None = Field(
+        default=None,
+        max_length=128,
+        description="Optional client-supplied idempotency key to prevent duplicate task creation",
     )
 
     @field_validator("prompt")
@@ -39,9 +47,30 @@ class TaskCreateRequest(BaseModel):
         cleaned = v.strip()
         return cleaned or None
 
+    @field_validator("idempotency_key")
+    @classmethod
+    def clean_idempotency_key(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        return cleaned or None
+
 
 class ApprovalRequest(BaseModel):
     note: str | None = Field(default=None, max_length=500, description="Optional reviewer note")
+    idempotency_key: str | None = Field(
+        default=None,
+        max_length=128,
+        description="Optional idempotency key for duplicate approve/reject retries",
+    )
+
+    @field_validator("idempotency_key")
+    @classmethod
+    def clean_approval_idem_key(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        return cleaned or None
 
 
 class StepLog(BaseModel):
@@ -112,6 +141,26 @@ class TaskResponse(BaseModel):
     error: str | None = None
     step_count: int = 0
     max_steps: int = 8
+    idempotency_key: str | None = None
+    attempt_count: int = 0
+    max_attempts: int = 3
+    worker_id: str | None = None
+    lease_expires_at: str | None = None
+    heartbeat_at: str | None = None
+    next_retry_at: str | None = None
+    failure_type: str | None = None
+    last_error: str | None = None
+    pending_decision: Literal["approved", "rejected"] | None = None
+    approval_note: str | None = None
+    approval_decided_at: str | None = None
+    approval_decided_by: str | None = None
+    approval_idempotency_key: str | None = None
+    draft_audit_version: int = 0
+    task_version: int = 1
+    queued_at: str | None = None
+    started_at: str | None = None
+    completed_at: str | None = None
+    cancelled_at: str | None = None
     created_at: str
     updated_at: str
 
@@ -122,15 +171,78 @@ class TaskSummary(BaseModel):
     prompt: str
     status: TaskStatus
     step_count: int
+    attempt_count: int = 0
     has_pending_draft: bool = False
     created_at: str
     updated_at: str
+
+
+class TaskPageResponse(BaseModel):
+    items: list[TaskSummary] = Field(default_factory=list)
+    next_cursor: str | None = None
+    has_more: bool = False
+
+
+class TaskEventResponse(BaseModel):
+    event_id: str
+    task_id: str
+    user_id: str | None = None
+    event_type: str
+    from_status: str | None = None
+    to_status: str | None = None
+    actor: str
+    payload: dict[str, Any] = Field(default_factory=dict)
+    created_at: str
+
+
+class TaskEventPageResponse(BaseModel):
+    items: list[TaskEventResponse] = Field(default_factory=list)
+    next_cursor: str | None = None
+    has_more: bool = False
+
+
+class TaskExecutionLogResponse(BaseModel):
+    log_id: int
+    task_id: str
+    attempt_number: int | None = None
+    worker_id: str | None = None
+    level: Literal["debug", "info", "warning", "error"]
+    component: str
+    message: str
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    created_at: str
+
+
+class TaskExecutionLogPageResponse(BaseModel):
+    items: list[TaskExecutionLogResponse] = Field(default_factory=list)
+    next_cursor: str | None = None
+    has_more: bool = False
+
+
+class TaskRetryHistoryResponse(BaseModel):
+    retry_id: int
+    task_id: str
+    attempt_number: int
+    worker_id: str | None = None
+    retry_kind: Literal["automatic", "terminal"]
+    failure_type: Literal["transient", "timeout", "permanent"]
+    error_message: str
+    backoff_seconds: float | None = None
+    next_retry_at: str | None = None
+    created_at: str
+
+
+class TaskRetryHistoryPageResponse(BaseModel):
+    items: list[TaskRetryHistoryResponse] = Field(default_factory=list)
+    next_cursor: str | None = None
+    has_more: bool = False
 
 
 class HealthResponse(BaseModel):
     status: Literal["ok", "degraded"]
     database: Literal["ok", "error"]
     ollama: Literal["ok", "error"]
+    redis: Literal["ok", "disabled", "error"] = "disabled"
     ollama_model: str
     embed_model: str
     model_available: bool
