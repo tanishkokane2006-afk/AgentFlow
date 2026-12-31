@@ -18,8 +18,26 @@ MAX_QUERY_CHARS = 500
 EmbedFn = Callable[[str], list[float]]
 
 
+def _validate_vector(raw: Any, label: str = "embedding") -> list[float]:
+    if not isinstance(raw, list) or not raw:
+        raise ValueError(f"{label} must be a non-empty list of finite numbers.")
+    out: list[float] = []
+    for idx, val in enumerate(raw):
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise ValueError(f"{label} contains a non-numeric value at index {idx}.")
+        fval = float(val)
+        if not math.isfinite(fval):
+            raise ValueError(f"{label} contains a non-finite value (NaN/Inf) at index {idx}.")
+        out.append(fval)
+    return out
+
+
 def cosine_similarity(a: list[float], b: list[float]) -> float:
     if not a or not b or len(a) != len(b):
+        return 0.0
+    if not all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(float(x)) for x in a):
+        return 0.0
+    if not all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(float(x)) for x in b):
         return 0.0
     dot = sum(x * y for x, y in zip(a, b))
     norm_a = math.sqrt(sum(x * x for x in a))
@@ -43,7 +61,7 @@ def ollama_embed_text(text: str) -> list[float]:
         emb = data.get("embedding")
         if not isinstance(emb, list) or not emb:
             raise RuntimeError("Ollama returned an empty embedding vector.")
-        return [float(x) for x in emb]
+        return _validate_vector(emb, "Ollama embedding")
     except httpx.ConnectError as exc:
         raise RuntimeError(
             f"Ollama is unreachable at {settings.ollama_base_url}. Start Ollama and try again."
@@ -70,14 +88,20 @@ class LocalVectorStore:
     def exists(self) -> bool:
         return self.path.exists()
 
-    def load(self) -> list[dict[str, Any]]:
+    def load_with_metadata(self) -> tuple[str | None, list[dict[str, Any]]]:
         if not self.path.exists():
-            return []
+            return None, []
         with self.path.open("r", encoding="utf-8") as f:
             data = json.load(f)
         if not isinstance(data, dict) or not isinstance(data.get("documents"), list):
-            return []
-        return data["documents"]
+            return None, []
+        raw_model = data.get("embedding_model")
+        model = raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else None
+        return model, data["documents"]
+
+    def load(self) -> list[dict[str, Any]]:
+        _, docs = self.load_with_metadata()
+        return docs
 
     def save(self, documents: list[dict[str, Any]], model_name: str) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -96,7 +120,7 @@ class LocalVectorStore:
         indexed: list[dict[str, Any]] = []
         for doc in raw_docs:
             text_for_embedding = f"{doc['title']}\nCategory: {doc['category']}\n{doc['content']}"
-            vector = embed_fn(text_for_embedding)
+            vector = _validate_vector(embed_fn(text_for_embedding), f"Document '{doc['id']}' embedding")
             indexed.append(
                 {
                     "id": doc["id"],
@@ -114,19 +138,39 @@ class LocalVectorStore:
         query: str,
         top_k: int = DEFAULT_TOP_K,
         embed_fn: EmbedFn = ollama_embed_text,
+        expected_model: str | None = None,
     ) -> list[dict[str, Any]]:
-        docs = self.load()
+        stored_model, docs = self.load_with_metadata()
         if not docs:
             raise FileNotFoundError(
                 "Local vector store is empty or missing. Run backend/scripts/seed_data.py first."
             )
-        q_vec = embed_fn(query)
+        configured_model = (
+            settings.ollama_embed_model if expected_model is None else expected_model
+        ).strip()
+        # Preserve backward compatibility when stored model metadata is absent.
+        if stored_model and configured_model and stored_model != configured_model:
+            raise ValueError(
+                f"Vector store embedding model mismatch: store was built with '{stored_model}', "
+                f"but configured OLLAMA_EMBED_MODEL is '{configured_model}'. "
+                "Regenerate the vector store by running: "
+                "backend\\.venv\\Scripts\\python.exe backend\\scripts\\seed_data.py"
+            )
+        q_vec = _validate_vector(embed_fn(query), "Query embedding")
         scored: list[dict[str, Any]] = []
         for doc in docs:
-            score = cosine_similarity(q_vec, doc.get("embedding", []))
+            doc_id = doc.get("id", "unknown")
+            doc_vec = _validate_vector(doc.get("embedding"), f"Document '{doc_id}' embedding")
+            if len(doc_vec) != len(q_vec):
+                raise ValueError(
+                    f"Vector store dimension mismatch for document '{doc_id}': "
+                    f"stored {len(doc_vec)} dims, query produced {len(q_vec)} dims. "
+                    "Regenerate the vector store with backend\\scripts\\seed_data.py."
+                )
+            score = cosine_similarity(q_vec, doc_vec)
             scored.append(
                 {
-                    "id": doc["id"],
+                    "id": doc_id,
                     "title": doc["title"],
                     "category": doc["category"],
                     "content": doc["content"],

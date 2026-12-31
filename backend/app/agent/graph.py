@@ -684,6 +684,30 @@ def build_agent_graph(
                 "steps": _append_step(state, "respond", "Returned safe error message."),
             }
 
+        if state.get("approval_decision") == "approved":
+            draft = state.get("pending_draft") or {}
+            draft_id = draft.get("draft_id") or "unknown"
+            recipients = ", ".join(draft.get("recipients") or []) or "none"
+            subject = draft.get("subject") or "(no subject)"
+            note_part = f"\n- **Reviewer note:** {state['approval_note']}" if state.get("approval_note") else ""
+            body_text = str(draft.get("body") or "").strip()
+            body_part = f"\n\n{body_text}" if body_text else ""
+            return {
+                "final_response": (
+                    "The email draft has been **approved** and **finalized** (**not sent**).\n\n"
+                    "- **Status:** approved (finalized, not sent)\n"
+                    f"- **Draft ID:** `{draft_id}`\n"
+                    f"- **To:** {recipients}\n"
+                    f"- **Subject:** {subject}{note_part}{body_part}"
+                ),
+                "status": "completed",
+                "steps": _append_step(
+                    state,
+                    "respond",
+                    "Finalized approved email draft from authoritative checkpoint state (not sent).",
+                ),
+            }
+
         if state.get("approval_decision") == "rejected":
             note_part = f" Reviewer note: {state['approval_note']}" if state.get("approval_note") else ""
             return {
@@ -785,10 +809,10 @@ def build_agent_graph(
             return "respond"
         return "agent"
 
-    def route_after_approval(state: AgentState) -> str:
-        if state.get("approval_decision") == "rejected":
-            return "respond"
-        return "agent"
+    def route_after_approval(_state: AgentState) -> str:
+        # Both approved and rejected decisions finalize deterministically from authoritative
+        # checkpoint state so an extra LLM call cannot contradict DB/draft status.
+        return "respond"
 
     graph = StateGraph(AgentState)
     graph.add_node("route_intent", route_intent_node)

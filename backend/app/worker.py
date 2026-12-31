@@ -841,6 +841,10 @@ def main() -> int:
     signal.signal(signal.SIGINT, _handle_signal)
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, _handle_signal)
+    if hasattr(signal, "SIGBREAK"):
+        # Windows graceful shutdown for subprocesses created with CREATE_NEW_PROCESS_GROUP
+        # (Popen.terminate() invokes TerminateProcess and bypasses Python signal handlers).
+        signal.signal(signal.SIGBREAK, _handle_signal)
 
     exit_code = 0
     try:

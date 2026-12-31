@@ -232,7 +232,7 @@ def test_document_search_ranks_semantic_matches(tmp_path: Path):
         {"id": "d2", "title": "Interviews", "category": "policy", "content": "Three interview rounds with feedback."},
         {"id": "d3", "title": "Email Policy", "category": "policy", "content": "Every email must stay a draft until approved."},
     ]
-    count = store.build_and_save(docs, embed_fn=_fake_embed, model_name="fake-embed")
+    count = store.build_and_save(docs, embed_fn=_fake_embed, model_name="nomic-embed-text")
     assert count == 3
 
     document_search.set_document_search_deps(embed_fn=_fake_embed, store_path=store_path)
@@ -241,6 +241,62 @@ def test_document_search_ranks_semantic_matches(tmp_path: Path):
     assert res["count"] == 2
     assert res["results"][0]["id"] == "d1"
     assert res["results"][0]["score"] > res["results"][1]["score"]
+
+
+def test_document_search_model_mismatch_and_missing_metadata(tmp_path: Path):
+    import json as json_mod
+
+    store_path = tmp_path / "vs_mismatch.json"
+    store = document_search.LocalVectorStore(store_path)
+    docs = [{"id": "d1", "title": "Policy", "category": "policy", "content": "Minimum CGPA 7.5."}]
+    store.build_and_save(docs, embed_fn=_fake_embed, model_name="other-embed-model")
+
+    document_search.set_document_search_deps(embed_fn=_fake_embed, store_path=store_path)
+    mismatch = document_search.execute_document_search(query="cgpa policy", top_k=1)
+    assert mismatch["ok"] is False
+    assert "mismatch" in mismatch["error"].lower()
+    assert "seed_data.py" in mismatch["error"]
+
+    # Backward compatibility: legacy store without embedding_model metadata still works.
+    legacy_path = tmp_path / "vs_legacy.json"
+    legacy_path.write_text(
+        json_mod.dumps({"documents": [{**docs[0], "embedding": _fake_embed("cgpa policy")}]}),
+        encoding="utf-8",
+    )
+    document_search.set_document_search_deps(embed_fn=_fake_embed, store_path=legacy_path)
+    legacy_res = document_search.execute_document_search(query="cgpa policy", top_k=1)
+    assert legacy_res["ok"] is True
+    assert legacy_res["results"][0]["id"] == "d1"
+
+
+def test_document_search_dimension_mismatch_and_non_finite_vectors(tmp_path: Path):
+    import json as json_mod
+
+    store_path = tmp_path / "vs_dim.json"
+    store = document_search.LocalVectorStore(store_path)
+    docs = [{"id": "d1", "title": "Policy", "category": "policy", "content": "CGPA."}]
+    store.build_and_save(docs, embed_fn=lambda _t: [1.0, 0.0, 0.0], model_name="nomic-embed-text")
+
+    document_search.set_document_search_deps(embed_fn=lambda _t: [1.0, 0.0], store_path=store_path)
+    dim_res = document_search.execute_document_search(query="cgpa", top_k=1)
+    assert dim_res["ok"] is False
+    assert "dimension mismatch" in dim_res["error"].lower()
+
+    # Reject NaN and Infinity in query and stored embeddings.
+    document_search.set_document_search_deps(embed_fn=lambda _t: [float("nan"), 0.0, 0.0], store_path=store_path)
+    nan_res = document_search.execute_document_search(query="cgpa", top_k=1)
+    assert nan_res["ok"] is False
+    assert "non-finite" in nan_res["error"].lower()
+
+    inf_path = tmp_path / "vs_inf.json"
+    inf_path.write_text(
+        json_mod.dumps({"embedding_model": "nomic-embed-text", "documents": [{**docs[0], "embedding": [1.0, float("inf")]}]}),
+        encoding="utf-8",
+    )
+    document_search.set_document_search_deps(embed_fn=lambda _t: [1.0, 0.0], store_path=inf_path)
+    inf_res = document_search.execute_document_search(query="cgpa", top_k=1)
+    assert inf_res["ok"] is False
+    assert "non-finite" in inf_res["error"].lower()
 
 
 def test_document_search_validation_and_missing_store(tmp_path: Path):

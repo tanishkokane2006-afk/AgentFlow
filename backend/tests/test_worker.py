@@ -923,3 +923,61 @@ def test_main_uses_os_exit_when_worker_is_fatal_stuck(monkeypatch):
     assert closed["client"] is False
     assert closed["lock"] is False  # OS releases lock upon process exit.
 
+
+def test_main_registers_sigbreak_handler_on_windows(monkeypatch):
+    import signal as signal_mod
+    import app.worker as worker_mod
+
+    registered: dict[int, object] = {}
+    orig_signal = worker_mod.signal.signal
+
+    class DummyLock:
+        def __init__(self, _path):
+            pass
+
+        def acquire(self):
+            pass
+
+        def release(self):
+            pass
+
+    class DummyRunner:
+        def __init__(self, **_kwargs):
+            pass
+
+        def close(self):
+            pass
+
+    class CleanWorker:
+        def __init__(self, **_kwargs):
+            self.fatal_stuck = False
+
+        def request_shutdown(self):
+            pass
+
+        def run_forever(self):
+            return 0
+
+    def capture_signal(sig, handler):
+        registered[sig] = handler
+        return orig_signal(sig, handler)
+
+    monkeypatch.setattr(worker_mod, "SingleInstanceLock", DummyLock)
+    monkeypatch.setattr(worker_mod, "TaskRunner", DummyRunner)
+    monkeypatch.setattr(worker_mod, "TaskWorker", CleanWorker)
+    monkeypatch.setattr(worker_mod, "verify_worker_schema_ready", lambda _r: None)
+    monkeypatch.setattr(worker_mod, "close_client", lambda: None)
+    monkeypatch.setattr(worker_mod.signal, "signal", capture_signal)
+
+    try:
+        assert worker_mod.main() == 0
+        assert signal_mod.SIGINT in registered
+        if hasattr(signal_mod, "SIGTERM"):
+            assert signal_mod.SIGTERM in registered
+        if hasattr(signal_mod, "SIGBREAK"):
+            assert signal_mod.SIGBREAK in registered
+            assert registered[signal_mod.SIGBREAK] is registered[signal_mod.SIGINT]
+    finally:
+        for sig in list(registered):
+            orig_signal(sig, signal_mod.SIG_DFL)
+

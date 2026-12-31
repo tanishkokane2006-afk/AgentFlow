@@ -131,6 +131,9 @@ Set-Location backend
 # Terminal 2 — Background worker (requires migrations 001..006)
 Set-Location backend
 .\.venv\Scripts\python.exe -m app.worker
+# Windows graceful stop: press Ctrl+C / Ctrl+Break interactively.
+# For scripts/tests on Windows, start with CREATE_NEW_PROCESS_GROUP and send
+# signal.CTRL_BREAK_EVENT (avoid Popen.terminate(), which invokes TerminateProcess).
 
 # Terminal 3 — React UI (binds strictly to 127.0.0.1:5173)
 Set-Location frontend

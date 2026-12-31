@@ -205,20 +205,29 @@ def test_full_async_approve_flow_across_worker_restart_without_api_sqlite(tmp_pa
     assert not api_sqlite.exists()
 
     # 4. Worker 2 starts fresh from the same SQLite file and resumes the EXACT checkpoint.
-    llm2 = ScriptedLLM([AIMessage(content="Draft approved and finalized (not sent).")])
+    #    Approved resume routes deterministically to respond() without calling the LLM again,
+    #    so contradictory LLM text cannot override authoritative approval state.
+    llm2 = ScriptedLLM([AIMessage(content="Status: pending_approval (awaiting human approval)")])
     runner2 = TaskRunner(llm_factory=lambda _tools: llm2, checkpoint_db_path=worker_sqlite)
     worker2 = TaskWorker(queue=q, repository=repo, runner=runner2, worker_id="worker-2")
     assert worker2.run_once() == "completed"
     runner2.close()
 
-    # Only 1 LLM call (final summary) — workflow was NOT restarted from plan/agent!
-    assert llm2.calls == 1
+    assert llm2.calls == 0
     assert db.tasks[task_id]["status"] == "completed"
     assert db.tasks[task_id]["completed_at"] is not None
     assert db.tasks[task_id]["pending_draft"]["status"] == "approved"
     assert db.tasks[task_id]["pending_draft"]["note"] == "Looks great"
     assert db.tasks[task_id]["tool_calls"][0]["status"] == "approved"
-    assert "not sent" in db.tasks[task_id]["result"].lower()
+    result_text = db.tasks[task_id]["result"]
+    assert "approved" in result_text.lower()
+    assert "finalized" in result_text.lower()
+    assert "not sent" in result_text.lower()
+    assert "pending_approval" not in result_text.lower()
+    assert "awaiting human approval" not in result_text.lower()
+    assert draft_id in result_text
+    assert "aarav.demo@example.com" in result_text
+    assert "Looks great" in result_text
     assert repo.drafts[draft_id]["status"] == "approved"
     assert repo.drafts[draft_id]["note"] == "Looks great"
     assert not api_sqlite.exists()
@@ -377,13 +386,20 @@ def test_cancel_vs_approve_race_never_overwrites_cancelled_task(tmp_path: Path, 
     draft_id = db.tasks[t2]["pending_draft"]["draft_id"]
     assert client.post(f"/tasks/{t2}/approve", json={"note": "Ship it"}).status_code == 202
 
-    def _cancel_during_resume(_call_no: int) -> None:
+    resume_llm = ScriptedLLM([AIMessage(content="Should never be called on approved resume.")])
+    runner3 = TaskRunner(llm_factory=lambda _tools: resume_llm, checkpoint_db_path=worker_sqlite)
+
+    orig_exec = runner3.execute_claimed_task
+
+    def _exec_then_cancel(task_doc, guard=None):
+        result = orig_exec(task_doc, guard=guard)
+        # Cancel in DB right as worker finishes resuming, before fenced completion UPDATE.
         db.tasks[t2]["status"] = "cancelled"
         db.tasks[t2]["worker_id"] = None
         db.tasks[t2]["lease_token"] = None
+        return result
 
-    resume_llm = ScriptedLLM([AIMessage(content="Should not be persisted.")], hook=_cancel_during_resume)
-    runner3 = TaskRunner(llm_factory=lambda _tools: resume_llm, checkpoint_db_path=worker_sqlite)
+    runner3.execute_claimed_task = _exec_then_cancel
     outcome = TaskWorker(queue=q, repository=repo, runner=runner3, worker_id="w2", heartbeat_interval_seconds=10.0).run_once()
     runner1.close()
     runner2.close()
@@ -553,34 +569,26 @@ def test_crash_before_checkpoint_persistence_reruns_llm(tmp_path: Path, monkeypa
     q = InMemoryLeaseQueue(db.tasks)
     repo = AuditFakeRepo(db.tasks)
 
-    task_id = client.post("/tasks", json={"prompt": "Draft email to Aarav"}).json()["task_id"]
+    task_id = client.post("/tasks", json={"prompt": "List open jobs"}).json()["task_id"]
 
-    # Pause at approval_gate checkpoint.
-    llm1 = _draft_llm()
-    runner1 = TaskRunner(llm_factory=lambda _tools: llm1, checkpoint_db_path=worker_sqlite)
-    assert TaskWorker(queue=q, repository=repo, runner=runner1, worker_id="w1").run_once() == "awaiting_approval"
-    runner1.close()
-
-    assert client.post(f"/tasks/{task_id}/approve", json={"note": "Proceed"}).status_code == 202
-
-    # Attempt 1 crashes inside LLM call BEFORE LangGraph commits the post-resume checkpoint.
+    # Attempt 1 crashes inside LLM call BEFORE LangGraph commits the node checkpoint.
     crash_llm = ScriptedLLM([ConnectionError("connection dropped mid-generation")])
-    runner2 = TaskRunner(llm_factory=lambda _tools: crash_llm, checkpoint_db_path=worker_sqlite)
-    outcome1 = TaskWorker(queue=q, repository=repo, runner=runner2, worker_id="w2").run_once()
-    runner2.close()
+    runner1 = TaskRunner(llm_factory=lambda _tools: crash_llm, checkpoint_db_path=worker_sqlite)
+    outcome1 = TaskWorker(queue=q, repository=repo, runner=runner1, worker_id="w1").run_once()
+    runner1.close()
     assert outcome1 == "retrying"
     assert crash_llm.calls == 1
 
     # Make retry immediately due and restart worker -> LLM MUST be called again because
-    # the resumed checkpoint was NOT committed before the crash (at-least-once, not exactly-once).
+    # no checkpoint was committed before the crash (at-least-once, not exactly-once).
     db.tasks[task_id]["next_retry_at"] = None
-    retry_llm = ScriptedLLM([AIMessage(content="Draft approved and finalized on retry (not sent).")])
-    runner3 = TaskRunner(llm_factory=lambda _tools: retry_llm, checkpoint_db_path=worker_sqlite)
-    outcome2 = TaskWorker(queue=q, repository=repo, runner=runner3, worker_id="w3").run_once()
-    runner3.close()
+    retry_llm = ScriptedLLM([AIMessage(content="Open jobs listed on retry.")])
+    runner2 = TaskRunner(llm_factory=lambda _tools: retry_llm, checkpoint_db_path=worker_sqlite)
+    outcome2 = TaskWorker(queue=q, repository=repo, runner=runner2, worker_id="w2").run_once()
+    runner2.close()
 
     assert outcome2 == "completed"
-    assert retry_llm.calls == 1  # Executed again because prior crash happened before checkpoint commit!
+    assert retry_llm.calls >= 1  # Executed again because prior crash happened before checkpoint commit!
     assert db.tasks[task_id]["status"] == "completed"
 
 
