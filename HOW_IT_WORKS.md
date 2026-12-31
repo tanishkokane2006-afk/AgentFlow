@@ -1,158 +1,139 @@
 # How AgentFlow Works
 
-This guide explains every part of AgentFlow in plain English, points to the exact files and functions, walks through one full task step by step, and includes 15 likely interview questions with short answers.
+This guide explains the **actual current architecture** of AgentFlow (Phases 1–12E), points to exact files and functions, walks through one complete asynchronous task lifecycle, and includes interview questions grounded in real implementation trade-offs.
+
+For quick setup, API endpoints, configuration defaults, and validation status, see [README.md](README.md). For migration apply/rollback order, see [backend/migrations/README.md](backend/migrations/README.md).
 
 ---
 
-## 1. The Big Picture
+## 1. Process Architecture (API vs. Worker)
 
-AgentFlow turns a plain-English request into a controlled multi-step workflow:
+AgentFlow separates request intake from durable LLM/tool execution across two independent processes:
 
-1. FastAPI validates the request with Pydantic (`backend/app/schemas.py`, `backend/app/main.py`).
-2. `TaskRunner` (`backend/app/agent/runner.py`) creates a task row in **Supabase Postgres**, loads recent memory for that `session_id`, and invokes the compiled LangGraph graph.
-3. The LangGraph graph (`backend/app/agent/graph.py`) moves through stateful nodes: `route_intent` → `plan` → `agent` → `tools` → `approval_gate` (only for email drafts) → `respond`, with a bounded `router_nudge` loop back to `agent` when a required tool is skipped or a `db_query` returns 0 rows.
-4. Every step, tool call, argument, result preview, timing, and approval decision is persisted in Supabase Postgres (`public.tasks` and `public.email_drafts`).
-5. The React dashboard (`frontend/src/App.jsx`) renders a responsive ChatGPT-style thread with clean Markdown tables (plus auto-table conversion for legacy key-value bullet walls), light/dark theme toggle, a single status popover, mobile history drawer, approval cards, and a collapsible **Activity & Details** drawer.
-
----
-
-## 2. The Graph & State
-
-- **State schema:** `AgentState` in `backend/app/agent/state.py`. It is a `TypedDict` holding:
-  - `task_id`, `session_id`, `user_prompt`
-  - `intent`, `required_tools`, `inline_emails`: set by `route_intent_node` using `classify_intent` (`backend/app/agent/router.py`)
-  - `router_retries`, `empty_result_retries`: counters bounding automatic retry nudges
-  - `plan`: list of short step strings produced by `plan_node`
-  - `messages`: conversation message list using LangGraph's `add_messages` reducer so every node appends rather than overwrites
-  - `step_count` and `max_steps`: loop protection
-  - `steps`: ordered execution trace (`step`, `node`, `message`, `timestamp`)
-  - `tool_calls`: structured tool-call log (`call_id`, `tool_name`, `arguments`, `status`, `result_preview`, `duration_ms`, `timestamp`)
-  - `pending_draft`, `approval_decision`, `approval_note`
-  - `final_response`, `error`, `status`
-- **Graph builder:** `build_agent_graph` in `backend/app/agent/graph.py`.
-  - `START` → `route_intent` → `plan`
-  - `plan` → `agent` (or `respond` if planning failed)
-  - `agent` → `tools` if the LLM returned `tool_calls`, `router_nudge` if a required tool was skipped or `db_query` returned 0 results (bounded by `MAX_ROUTER_RETRIES = 2`, `MAX_EMPTY_RESULT_RETRIES = 1`, and `max_steps`), otherwise `respond`
-  - `router_nudge` → `agent`
-  - `tools` → `approval_gate` if `email_draft` created a `pending_approval` draft, otherwise back to `agent`
-  - `approval_gate` → `agent` on approve (to produce a clean final summary), or `respond` on reject (draft discarded)
-  - `respond` → `END`
-
-### 2b. Intent Router, Validation Feedback & Retry Loop
-
-- **Deterministic intent router (`classify_intent` in `backend/app/agent/router.py`):** Runs in `route_intent_node` with zero extra LLM calls. Simple regex rules detect `email`, `lookup_and_email`, `lookup`, `document`, `refusal_write` (delete/modify requests), and `general`. Policy questions about emails (e.g., *"What is our policy on automated outreach emails?"*) are explicitly routed to `document_search` instead of `email_draft`.
-- **Schema validation with actionable feedback (`validate_db_query` in `backend/app/tools/db_query.py`, `_format_tool_error` in `backend/app/agent/graph.py`):** When the LLM supplies a wrong column (e.g., `title` on `candidates`), bad enum casing (e.g., `"full_time"` instead of `"Full-time"`), an email address inside `name`, a raw operator string as a value (e.g., `{"skills": "$eq"}`), top-level `$and`, top-level `$regex`/`$options` (returns nested example), or a missing required argument, AgentFlow returns a short error naming the exact allowed columns/values (stripping Pydantic docs URLs) so the model can self-correct on its next turn.
-- **Empty-result retry (`execute_db_query` + `router_nudge_node`):** If `db_query` returns `0` matches, the response includes a `hint` with valid columns and enum values. If the model tries to give up immediately, `route_after_agent` routes through `router_nudge_node` once (`MAX_EMPTY_RESULT_RETRIES = 1`) to let it retry with corrected filters.
-- **Required-tool enforcement (`router_nudge_node`):** If the LLM stops without calling a tool required by the intent router (such as `email_draft` on a draft/write/send/email request), `router_nudge_node` appends a short corrective `HumanMessage` (including any inline or previously queried email addresses) up to `MAX_ROUTER_RETRIES = 2` times before finishing.
+1. **FastAPI API (`backend/app/main.py`):** Stateless HTTP process. Authenticates users via Supabase Auth JWTs, validates inputs with Pydantic (`backend/app/schemas.py`), persists tasks (`pending` → `queued`), returns **`HTTP 202 Accepted`**, serves keyset-paginated task lists and audit tabs, and records human approval/rejection decisions. It **never** opens or mounts `checkpoints.sqlite` (`API_ENABLE_CHECKPOINTER=false`).
+2. **Background Worker (`backend/app/worker.py`):** Single-instance durable process guarded by an OS-level `SingleInstanceLock` (`fcntl.flock` / `msvcrt.locking` in `backend/app/tasks/fencing.py`). Sole owner of `checkpoints.sqlite` (`/data/checkpoints.sqlite` in Docker). Runs `verify_worker_schema_ready()` read-only at startup and fails fast with exit code **`3`** if migrations `001`–`006` are missing (zero non-atomic REST fallback).
+3. **PostgreSQL 17 (Supabase):** Authoritative source of truth for tasks, leases, drafts, lifecycle events, diagnostic logs, retry history, and the transactional outbox.
+4. **Optional Redis 7 (`backend/app/infra/redis_client.py`):** Disabled by default (`REDIS_ENABLED=false`). When enabled, provides fail-open task-status caching and strictly advisory locks. Redis outages never block startup or mark `/readyz` unhealthy.
+5. **React 18 + Vite 5 UI (`frontend/src/`):** Talks exclusively to FastAPI over HTTP JSON with Bearer JWTs (zero direct Supabase SDK calls in the browser). Polls task status with adaptive backoff (`useTaskPolling`), handles cursor pagination (`usePagedResource`), and displays Events / Logs / Retries audit tabs (`TaskAuditPanel`).
 
 ---
 
-## 3. Supabase Postgres Layer & LLM Tool Calling
+## 2. Authentication & Task Ownership
 
-- **Database client (`backend/app/db.py`):** Initializes a singleton backend-only Supabase client using `SUPABASE_URL` and `SUPABASE_SECRET_KEY` (with fallback to legacy `SUPABASE_SERVICE_ROLE_KEY`). `ping_supabase()` checks connectivity via a lightweight `candidates` select for `/health`.
-- **Security:** All 4 tables (`candidates`, `job_postings`, `tasks`, `email_drafts`) have **Row Level Security (RLS) enabled** and all privileges revoked from `anon` and `authenticated`. Only the FastAPI backend accesses Supabase using its secret key—never the browser.
-- **Chat model (`create_chat_model` in `backend/app/agent/llm.py`):** Creates a `ChatOllama` instance with `temperature=0` and binds all three tools via `.bind_tools(ALL_TOOLS)`.
-- **The three tools registered in `ALL_TOOLS` (`backend/app/agent/graph.py`):**
-  - `db_query_tool` (`backend/app/tools/db_query.py`): validates table, columns, enums, operators, regex safety, and row cap (`MAX_QUERY_LIMIT = 25`), then translates the validated filter dictionary into parameterized Supabase PostgREST SDK calls (`.eq`, `.neq`, `.gt`, `.gte`, `.lt`, `.lte`, `.in_`, `.overlaps`, `.contains`, `.ilike`, `.like`, `.order`, `.limit`).
-  - `document_search_tool` (`backend/app/tools/document_search.py`): embeds the query with Ollama `nomic-embed-text` (`ollama_embed_text`), loads `backend/data/vector_store.json`, computes `cosine_similarity`, and returns the top matches (max 5).
-  - `email_draft_tool` (`backend/app/tools/email_draft.py`): validates recipients, subject, and body (`validate_email_draft`) and returns a draft object with `status: "pending_approval"`. It never sends emails.
+- **Client isolation (`backend/app/db.py`):** `get_client()` returns a backend-only singleton Supabase client initialized with `SUPABASE_URL` + `SUPABASE_SECRET_KEY` (never exposed to the browser). Auth routes (`/auth/signup`, `/auth/login`, and JWT verification in `backend/app/auth.py`) always use a fresh `create_auth_client()` so `supabase-py` never mutates the singleton DB client's `Authorization` header.
+- **Authorization:** Every `/tasks*` endpoint requires `get_current_user` (Supabase Auth `get_user(token)`). Repository reads, updates, cancellations, retries, approvals, and audit queries filter strictly by `user_id` (`404` on cross-account access).
+- **Database security:** All 9 `public` tables have Row Level Security (RLS) enabled (`FORCE` disabled, 0 public policies) with `PUBLIC`, `anon`, and `authenticated` revoked and `service_role` granted exact least-privilege access. All 15 RPCs use `SECURITY DEFINER`, fixed `search_path = public, pg_temp`, and `service_role`-only `EXECUTE` grants.
+- **Pagination cursor safety (`backend/app/tasks/pagination.py`):** Keyset cursors validate `task_id` (`^[A-Za-z0-9_-]{1,128}$`), `event_id` (canonical UUID), integer IDs, and UTC ISO-8601 timestamps before constructing PostgREST filters.
 
 ---
 
-## 4. Conversation Memory (Per `session_id`)
+## 3. Asynchronous Task Lifecycle & State Machine
 
-- Memory is handled by `TaskRunner._build_session_memory_context` in `backend/app/agent/runner.py`.
-- Before starting a new task, it queries Supabase's `tasks` table for the latest 3 completed/rejected tasks sharing the same `session_id`.
-- It appends a compact summary of those turns to `AGENT_SYSTEM_PROMPT` so follow-up questions in the same session retain context (without blowing up the context window of a 3B local model).
+Defined in `backend/app/tasks/state_machine.py` and persisted in `public.tasks` (constraint `tasks_status_check`):
 
----
-
-## 5. Human-in-the-Loop Approval (`interrupt`)
-
-- After `tools_node` executes `email_draft` successfully, it stores the draft in `state["pending_draft"]` with `status: "pending_approval"`.
-- `route_after_tools` sends execution to `approval_gate_node` (`backend/app/agent/graph.py`).
-- `approval_gate_node` calls LangGraph's `interrupt(...)`, which pauses graph execution and saves the checkpoint in `InMemorySaver` under `thread_id = task_id`.
-- `TaskRunner.start_task` checks `bool(self.graph.get_state(config).next)` to detect the pause, marks the task `awaiting_approval`, upserts the task and draft to Supabase Postgres, and returns it to the frontend.
-- When the user clicks **Approve Draft** or **Reject & Discard**, FastAPI calls `TaskRunner.resolve_approval`, which invokes `self.graph.invoke(Command(resume={"decision": ..., "note": ...}), config=config)`:
-  - **Approved:** updates draft status to `approved`, updates the tool-call log status, and routes back to `agent` → `respond` to confirm the draft is finalized (and **not** sent).
-  - **Rejected:** discards the draft (`pending_draft = None`), records the draft as `rejected` in `public.email_drafts` for audit, sets task status to `rejected`, and routes straight to `respond`.
-  - **Server restarted while paused:** returns distinct outcome `"checkpoint_missing"` → HTTP `409` telling the user the draft's session expired after a restart and to re-run the task.
+- **Statuses:** `pending`, `queued`, `running`, `awaiting_approval`, `retrying`, `completed`, `rejected`, `failed`, `cancelled`.
+- **Submission (`POST /tasks`):** Supports `Idempotency-Key` (`X-Idempotent-Replay: true` on replay via unique index `uq_tasks_user_idempotency`). With `API_USE_ATOMIC_RPCS=true`, `create_task_with_outbox` creates the task, `task_events`, and `event_bus` outbox row atomically.
+- **Claiming (`claim_next_task` RPC):** Picks one runnable task (`queued`, due `retrying`, or expired `running` lease) enforcing **`attempt_count < max_attempts`** via `FOR UPDATE SKIP LOCKED`. Issues a fresh UUID `lease_token`, sets `lease_expires_at`, and increments `attempt_count`.
+- **Retries (`backend/app/tasks/retry_policy.py`):** Failures classify into `transient`, `timeout`, or `permanent`. Only `transient`/`timeout` below `max_attempts` enter `retrying` with bounded exponential backoff + jitter. Graceful shutdown releases leases via `release_task_lease` and decrements `attempt_count` so shutdowns do **not** consume retry budget or pollute `task_retry_history`.
+- **Cancellation:** `POST /tasks/{id}/cancel` transitions active/waiting tasks to `cancelled`. If a cancelled task already holds a `pending_decision`, ordinary `POST /tasks/{id}/retry` returns **`HTTP 409`** so an old approval decision is never silently resumed.
 
 ---
 
-## 6. Error Handling & Safety
+## 4. Fencing, Heartbeats, Timeouts & Shutdown
 
-- **LLM / Ollama failures:** `format_llm_error` in `backend/app/agent/llm.py` maps connection refused, timeouts, missing model (404), and unsupported-tool errors to clean user-facing messages.
-- **Loop guard:** `agent_node` checks `step_count > max_steps` (default `8`) and stops gracefully with a clear error message.
-- **Tool safety:**
-  - `validate_db_query` rejects non-allowlisted tables, columns, enums, `$where`/`$function`, top-level operators, unsafe regexes, invalid `sort_order`, and caps `limit` at 25. Zero raw SQL string interpolation is used.
-  - `execute_document_search` validates query length, caps `top_k` at 5, and returns a clear hint if `seed_data.py` has not generated the vector store yet.
-  - `tools_node` rejects unknown tool names and catches exceptions, formatting Pydantic `ValidationError` cleanly without URLs and returning JSON `{"ok": false, "error": "..."}` instead of crashing.
-- **API safety:** `create_app` in `backend/app/main.py` registers handlers for `RequestValidationError` (422), `DatabaseError` / `APIError` / `httpx.HTTPError` (503), and generic `Exception` (500) so stack traces are never returned to clients.
-- **Draft persistence logging:** `_persist_draft` in `runner.py` logs a warning if Supabase upsert fails rather than silently ignoring errors.
+Database fencing alone cannot stop a stale Python thread from mutating local SQLite. AgentFlow layers three defenses:
+
+1. **Database lease fencing:** Every `renew_task_lease`, `release_task_lease`, `commit_task_transition`, and fallback fenced update requires `(task_id, worker_id, lease_token, status='running')`.
+2. **Cooperative execution & SQLite fencing (`backend/app/tasks/fencing.py`):** A heartbeat thread renews the PostgreSQL lease every `WORKER_HEARTBEAT_INTERVAL_SECONDS` (and independently renews the advisory Redis lock). If renewal fails because of cancellation or lease loss—or if timeout/shutdown triggers—`ExecutionGuard` flips state and `FencedCheckpointer` blocks all subsequent SQLite `put`, `put_writes`, and `delete_thread` calls.
+3. **Stuck-thread safety invariant:** If an execution thread ignores cooperative abort and remains alive past `WORKER_DRAIN_SECONDS`, the worker refuses to release the lease or claim another task and exits immediately via **`os._exit(1)`** so the OS terminates the stuck thread before lease expiry enables recovery.
+4. **Graceful shutdown:** `backend/app/worker.py` registers `SIGINT`, `SIGTERM`, and Windows `SIGBREAK` (`CREATE_NEW_PROCESS_GROUP` + `signal.CTRL_BREAK_EVENT`) to the same idempotent shutdown handler.
+
+**Delivery guarantee:** **At-least-once execution** (never claimed as exactly-once). A crash *after* a committed LangGraph checkpoint recovers without repeating checkpointed work; a crash *before* checkpoint commit may re-run an LLM/tool call on retry.
 
 ---
 
-## 7. Step-by-Step Walkthrough of an Example Task
+## 5. LangGraph Orchestration & Exact Four Tools
+
+State schema lives in `backend/app/agent/state.py`; graph builder lives in `backend/app/agent/graph.py`:
+
+```text
+START -> route_intent -> plan -> agent -> (tools | router_nudge | respond) -> END
+tools -> (approval_gate | agent)
+approval_gate --[interrupt / Command(resume=...)]--> respond
+```
+
+- **Intent router (`backend/app/agent/router.py`):** Zero-LLM-call regex classifier (`lookup`, `document`, `email`, `lookup_and_email`, `refusal_write`, `general`). Bounded `router_nudge` retries remind the 3B model when a required tool is skipped (`MAX_ROUTER_RETRIES=2`) or `db_query` returns 0 rows (`MAX_EMPTY_RESULT_RETRIES=1`).
+- **Four allowlisted tools:**
+  1. **`db_query` (`backend/app/tools/db_query.py`):** Read-only queries on `candidates` and `job_postings` via parameterized PostgREST SDK calls. Enforces allowlisted tables/columns/enums/operators (`$gt`, `$gte`, `$lt`, `$lte`, `$eq`, `$ne`, `$in`, `$nin`, `$regex`, `$options`), safe regex checks, `Decimal` → `float` normalization, and hard cap `25` rows.
+  2. **`document_search` (`backend/app/tools/document_search.py`):** Semantic cosine-similarity search over 5 seeded policy/FAQ documents embedded via Ollama `nomic-embed-text` (`POST /api/embeddings`). Validates stored `embedding_model` metadata (backward-compatible when absent), dimension match, and finite numbers (rejecting `NaN`/`Inf`). Missing store returns an actionable `ok: false` error without crashing the worker.
+  3. **`email_draft` (`backend/app/tools/email_draft.py`):** Validates recipients, subject, and body (rejecting placeholders like `<email_from_db_query_result>`). **Draft only**—no SMTP or mail-sending library exists anywhere in the repo.
+  4. **`rest_api_call` (`backend/app/tools/rest_api.py`):** Read-only HTTP `GET` strictly restricted to `REST_API_ALLOWLIST` (exact scheme/host/port/path-prefix match, blocks embedded credentials and redirects, timeout clamped `1–15s`, `16 KB` cap).
+
+---
+
+## 6. Persistent Checkpoints & Human Approval
+
+- **Checkpointer (`backend/app/agent/runner.py`):** Worker opens `SqliteSaver` (`checkpoints.sqlite`) keyed by `thread_id = task_id`. Paused approvals survive worker restarts.
+- **Pause:** When `email_draft` succeeds, `approval_gate_node` calls LangGraph `interrupt(...)`, transitioning the task to `awaiting_approval` and releasing worker resources.
+- **Decision (`POST /tasks/{id}/approve` or `/reject`):** API validates ownership/state, records `pending_decision`, `approval_note`, and optional `approval_idempotency_key`, re-queues the task, and returns **`202 Accepted`**.
+- **Resume (worker):** Worker resumes the exact existing checkpoint via `Command(resume={"decision": ..., "note": ...})` without restarting `plan` or `agent`.
+- **Deterministic finalization (Phase 11B):** `route_after_approval` always routes directly to `respond_node` for **both** approved and rejected decisions. Approved responses render directly from authoritative checkpoint state (`approved`, `finalized`, `not sent`, `draft_id`, recipients, subject, optional note, body)—preventing LLM prose from contradicting PostgreSQL state or mentioning stale `pending_approval`.
+
+---
+
+## 7. Transactional Outbox, Audit History & Caching
+
+- **Audit tables (migration `004`):**
+  - `public.task_events` (`ON DELETE RESTRICT`): immutable business lifecycle events.
+  - `public.task_retry_history` (`ON DELETE RESTRICT`): actual failed execution attempts only (`automatic` / `terminal`).
+  - `public.outbox_events` (`ON DELETE RESTRICT`): durable outbox split by `destination` (`internal_draft_audit` vs. `event_bus`).
+  - `public.task_execution_logs` (`ON DELETE CASCADE`): verbose worker diagnostics, prunable independently.
+- **Worker atomic commit (`commit_task_transition` RPC):** Updates `public.tasks` (fenced by `lease_token`), increments `draft_audit_version`, appends `task_events` and optional `task_retry_history`, and writes self-contained `draft.audit_upsert` (`internal_draft_audit`) + `event_bus` outbox rows inside **one PostgreSQL transaction**.
+- **Outbox delivery (`backend/app/tasks/outbox.py`):** `OutboxProcessor` claims **only** `destination = 'internal_draft_audit'` with its own lease token, applies `apply_draft_audit_outbox` guarded by monotonic `audit_version` (so out-of-order events cannot overwrite newer draft status), and moves exhausted failures to `dead_letter`. Because Kafka (Phase 6) is intentionally skipped, aged `event_bus` `pending` rows and aged `delivered` `internal_draft_audit` rows move to `public.outbox_events_archive` via `backend/scripts/maintain_outbox.py` (`--dry-run` default, `--apply` explicit).
+- **Optional Redis caching:** Uses generation-based invalidation + DB-trigger monotonic `tasks.task_version` (migration `005`) so stale `GET` responses cannot repopulate Redis after a committed mutation. Circuit breaker fails open to PostgreSQL.
+
+---
+
+## 8. Vector Store Initialization (`seed_data.py`)
+
+- **Docker reproducibility:** Neither `backend/Dockerfile` nor `backend/worker.Dockerfile` bakes `vector_store.json` into the image, and `.dockerignore` excludes it. The worker persists vectors in a dedicated named volume (`agentflow_vectors:/vectors`, separate from `agentflow_checkpoints:/data`); `api` mounts neither volume.
+- **Independent seeding:** `backend/scripts/seed_data.py --vectors-only` embeds the 5 policy/FAQ documents using Ollama (`nomic-embed-text`) with **zero** Supabase requirement (`--vectors-only` rejects `--skip-vectors` and `--reset`). Use `--skip-vectors` to seed only DB tables, or `--reset` only when intentionally wiping and re-seeding `candidates` and `job_postings`.
+- **Health probes:** `/healthz`, `/readyz`, and `/health` do **not** verify `vector_store.json` existence; missing vectors surface explicitly when `document_search` is called.
+
+---
+
+## 9. Step-by-Step Async Task Walkthrough
 
 **Prompt:** *"Shortlist candidates with Python skills and CGPA above 8.5, then draft an email to them"*
 
-1. **Submit (`POST /tasks`):** FastAPI validates `prompt` and `session_id` via `TaskCreateRequest` (`backend/app/schemas.py`).
-2. **Initialize (`TaskRunner.start_task`):** Generates `task_id`, upserts a `running` row into `public.tasks`, and loads any prior turns for `session_id`.
-3. **Route (`route_intent_node`):** `classify_intent` labels this `lookup_and_email` (`required_tools = ["db_query", "email_draft"]`).
-4. **Plan (`plan_node`):** Calls `qwen2.5:3b` (no tools bound) to generate a short numbered plan and logs it to `steps`.
-5. **First Agent Turn (`agent_node`):** Calls `qwen2.5:3b` with all 3 tools bound. Model emits a `db_query` call on `candidates` with `skills: {"$in": ["Python"]}` and `cgpa: {"$gt": 8.5}`.
-6. **Tool Execution (`tools_node`):** `validate_db_query` approves the query, PostgREST returns the 4 matching synthetic candidates, and `tools_node` logs duration and preview.
-7. **Second Agent Turn (`agent_node`):** Model reads the `ToolMessage` with candidate emails and emits an `email_draft` call containing those emails, a subject, and body.
-8. **Pause (`approval_gate_node`):** `route_after_tools` detects `pending_approval` and hits `interrupt(...)`. FastAPI returns HTTP `201` with `status: "awaiting_approval"` and the draft preview.
-9. **Human Review (`POST /tasks/{id}/approve` or `/reject`):** The React dashboard shows the **Review Email Draft** card. Clicking Approve calls `Command(resume={"decision": "approved"})`.
-10. **Finalize (`agent_node` → `respond_node`):** The agent summarizes the finalized draft (explicitly noting it was **not sent**). `TaskRunner` persists the final task and draft status to Supabase Postgres, and the UI displays the completed thread.
+1. **Submit (`POST /tasks`):** FastAPI authenticates JWT, checks `Idempotency-Key`, inserts `pending` → `queued`, and returns **`202 Accepted`**.
+2. **Claim (worker):** `claim_next_task` atomically locks the row (`SKIP LOCKED`), sets `running`, issues `lease_token`, starts heartbeat thread.
+3. **Execute graph:** `route_intent` (`lookup_and_email`) → `plan` → `agent` → `db_query` (returns matching synthetic candidates) → `agent` → `email_draft` (validates draft, no send) → `approval_gate` (`interrupt`).
+4. **Pause commit:** Worker commits `awaiting_approval` + `task_events` + self-contained `draft.audit_upsert` outbox event atomically and drains `internal_draft_audit` into `public.email_drafts`.
+5. **Human review:** React polling (`useTaskPolling`) observes `awaiting_approval` and renders the draft review card. Clicking **Approve** calls `POST /tasks/{id}/approve` → **`202 Accepted`** (`pending_decision='approved'`, `status='queued'`).
+6. **Resume & finalize:** Worker claims the task again, resumes `thread_id = task_id` via `Command(resume=...)`, routes straight to deterministic `respond_node` (stating `approved`, `finalized`, **`not sent`**), commits `completed`, updates `email_drafts` via outbox, and invalidates Redis cache if enabled.
 
 ---
 
-## 8. 15 Likely Interview Questions & Short Answers
+## 10. Key Interview Questions & Short Answers
 
-1. **What problem does AgentFlow solve?**
-   It demonstrates a safe, local-LLM agentic workflow assistant backed by Supabase Postgres that turns plain-English requests into audited tool calls with human approval before risky actions (email drafts).
-
-2. **Why did you use LangGraph instead of a simple while-loop?**
-   LangGraph gives explicit typed state, conditional routing, built-in `interrupt()` / `Command(resume=...)` pause-and-resume for human approval, and easy graph visualization.
-
-3. **Why did you choose `qwen2.5:3b` instead of `llama3.1:8b` or `qwen2.5:7b`?**
-   This laptop has 7.65 GB RAM and a 4 GB RTX 2050 GPU. 7B/8B models (~4.7–4.9 GB) exceed VRAM and swap heavily; `qwen2.5:3b` (~1.9 GB) fits in VRAM and supports native Ollama tool calling.
-
-4. **How do you prevent the LLM from executing arbitrary SQL or modifying records?**
-   `validate_db_query` enforces strict allowlists for tables (`candidates`, `job_postings`), columns, enums, and operators, rejects top-level operators and unsafe regexes, forces read-only PostgREST SDK calls (no raw SQL strings), and caps results at 25 rows.
-
-5. **How is Supabase secured if there is no user login yet?**
-   All 4 tables have Row Level Security (RLS) enabled and privileges revoked from `anon` and `authenticated`. Only FastAPI accesses Supabase using the server-side `SUPABASE_SECRET_KEY` kept in `.env` (never sent to the browser).
-
-6. **How does `document_search` work without Pinecone or paid embedding APIs?**
-   `seed_data.py` embeds the 5 documents locally using Ollama's `nomic-embed-text` and stores vectors in `backend/data/vector_store.json`. Queries are embedded the same way and ranked by pure-Python cosine similarity.
-
-7. **How does human-in-the-loop approval actually pause the workflow?**
-   `approval_gate_node` calls LangGraph's `interrupt(...)`, which saves state in `InMemorySaver` keyed by `thread_id = task_id`. Later, `POST /tasks/{id}/approve` or `/reject` resumes that exact checkpoint with `Command(resume=...)`.
-
-8. **What happens if FastAPI restarts while a draft is awaiting approval?**
-   Because `InMemorySaver` lives in RAM, `resolve_approval` detects the missing checkpoint and returns `"checkpoint_missing"` → HTTP `409` with a clear message telling the user to re-run the task.
-
-9. **Can the agent ever send an email by mistake?**
-   No. `email_draft.py` only constructs a JSON draft dictionary with validation—no SMTP or mail-sending library is imported anywhere in the project.
-
-10. **How did you improve tool-calling reliability for a 3B model?**
-    Strict `Literal`/enum schemas, `WHEN TO USE` / `WHEN NOT TO USE` docstrings, actionable validation error feedback (stripping Pydantic URLs), a deterministic regex intent router (`route_intent`), bounded `router_nudge` retries, and few-shot prompt examples.
-
-11. **How did you measure reliability honestly?**
-    With two live eval suites: a 15-prompt dev eval (`prompts_supabase.json`: `13/15 = 86.7%` on Supabase) and a 20-prompt held-out eval (`heldout_prompts_supabase.json`: `17/20 = 85.0%` on Supabase), plus earlier MongoDB baselines kept untouched for comparison.
-
-12. **How do you prevent infinite tool-calling loops?**
-    `agent_node` increments `step_count` on every LLM call and stops cleanly once it exceeds `max_steps` (default `8`), while `router_nudge` is capped at `MAX_ROUTER_RETRIES = 2` and `MAX_EMPTY_RESULT_RETRIES = 1`.
-
-13. **How does conversation memory work?**
-    `TaskRunner._build_session_memory_context` loads the last 3 completed/rejected tasks for the same `session_id` from Supabase Postgres and injects a compact summary into the system prompt.
-
-14. **How did you test the backend offline without hitting Supabase or Ollama?**
-    The 46 `pytest` tests inject a scripted `MockLLM` via `TaskRunner(llm_factory=...)` and in-memory fake Supabase query builders, testing real FastAPI routes, LangGraph interrupts, validation feedback, retries, `409` checkpoint-missing, and `503` DB errors.
-
-15. **What would you improve next for production?**
-    Replace `InMemorySaver` with a Postgres checkpointer so paused approvals survive restarts, add SSE streaming so users see live progress, add Supabase Auth with per-user RLS policies, and optionally move `vector_store.json` into Supabase `pgvector`.
+1. **Why use a PostgreSQL transactional outbox instead of Kafka?**
+   For a single-worker local workload, `FOR UPDATE SKIP LOCKED` + transactional outbox provides durable atomic event recording, retries, and dead-lettering without running a broker. `event_bus` rows preserve the clean seam if a dedicated relay/Kafka consumer is ever justified by real multi-consumer throughput.
+2. **If PostgreSQL updates are fenced by `lease_token`, why build `FencedCheckpointer` for SQLite?**
+   DB fencing only rejects stale Postgres writes; it cannot prevent a superseded worker thread from corrupting or advancing local SQLite checkpoints. `ExecutionGuard` + `FencedCheckpointer` block SQLite writes immediately upon abort detection.
+3. **Why call `os._exit(1)` instead of `sys.exit(1)` on a stuck thread?**
+   `sys.exit(1)` raises `SystemExit` only on the main thread and would still run `finally` cleanup (closing SQLite or releasing the lock underneath a live daemon thread). `os._exit(1)` terminates the process safely so the OS frees the lock before lease expiry triggers recovery.
+4. **Is execution exactly-once?**
+   No—explicitly **at-least-once** with fencing and idempotency. Crashes after checkpoint commit skip already-checkpointed work; crashes before commit can re-execute the in-flight LLM/tool step.
+5. **How does `task_version` + generation invalidation prevent stale Redis cache fills?**
+   A committed write invalidates the owner-scoped key and bumps a generation counter, while `trg_tasks_bump_version` atomically increments `tasks.task_version`. A slow `GET` reading pre-commit data cannot overwrite newer state or repopulate an invalidated generation.
+6. **Why `ON DELETE RESTRICT` on `task_events`/`outbox_events`, `ON DELETE CASCADE` on `task_execution_logs` and `email_drafts`?**
+   `email_drafts` keeps `ON DELETE CASCADE` for exact parity with the original Supabase schema. `task_events`, `task_retry_history`, and `outbox_events` use `RESTRICT` so deleting a task cannot silently wipe audit history or undelivered events, while high-volume `task_execution_logs` can be pruned independently.
+7. **Why set `search_path = public, pg_temp` on `SECURITY DEFINER` RPCs?**
+   Prevents search-path hijacking where an unprivileged caller could shadow built-in or table references inside a privileged function. Every RPC also revokes `EXECUTE` from `PUBLIC`, `anon`, and `authenticated`.
+8. **How would you scale beyond one worker?**
+   `SingleInstanceLock` only coordinates processes sharing a host/volume. Horizontal scaling requires migrating LangGraph checkpoints from `SqliteSaver` to PostgreSQL (`langgraph-checkpoint-postgres`) and enforcing rate limiting at an API gateway/reverse proxy.
+9. **How do you prevent a 3B local model from hallucinating approval status?**
+   `route_after_approval` skips the LLM entirely after `interrupt` resume and generates the final approval/rejection message deterministically from authoritative checkpoint state, while the UI renders badges strictly from API/DB status.
+10. **How do clean Docker builds avoid requiring Ollama or committed vector data?**
+    `vector_store.json` is `.dockerignore`d and never `COPY`'d into images. It lives on a dedicated `agentflow_vectors:/vectors` worker volume initialized explicitly via `seed_data.py --vectors-only` (Ollama only, no Supabase needed).
