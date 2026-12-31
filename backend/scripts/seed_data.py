@@ -136,13 +136,28 @@ def seed_vectors(skip_vectors: bool = False) -> int:
     )
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Seed AgentFlow Supabase Postgres tables and local vector store.")
-    parser.add_argument("--reset", action="store_true", help="Clear candidates and job_postings before seeding.")
+    parser.add_argument("--reset", action="store_true", help="Clear candidates and job_postings before seeding (destructive).")
     parser.add_argument("--skip-vectors", action="store_true", help="Skip generating document embeddings.")
-    args = parser.parse_args()
+    parser.add_argument(
+        "--vectors-only",
+        action="store_true",
+        help="Generate only the local vector store using Ollama (does not require Supabase).",
+    )
+    args = parser.parse_args(argv)
+
+    if args.vectors_only and args.skip_vectors:
+        parser.error("--vectors-only cannot be combined with --skip-vectors.")
+    if args.vectors_only and args.reset:
+        parser.error("--vectors-only cannot be combined with --reset.")
 
     try:
+        if args.vectors_only:
+            vec_count = seed_vectors(skip_vectors=False)
+            print(f"[OK] Vector store saved to {settings.vector_store_path}: {vec_count} documents")
+            return 0
+
         cand_count, job_count = seed_supabase(reset=args.reset)
         print(f"[OK] Supabase seeded: {cand_count} candidates, {job_count} job postings")
 
@@ -154,7 +169,8 @@ def main() -> int:
         print(f"[ERROR] Seeding failed: {exc}")
         return 1
     finally:
-        close_client()
+        if not args.vectors_only:
+            close_client()
 
 
 if __name__ == "__main__":

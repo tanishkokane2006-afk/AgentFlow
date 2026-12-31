@@ -25,8 +25,9 @@ frontend
 node_modules
 **/node_modules
 
-# Local SQLite checkpoints and locks (worker uses a named volume)
+# Local SQLite checkpoints, locks, and generated vector store (worker uses named volumes)
 backend/data/checkpoints.sqlite*
+backend/data/vector_store.json
 **/*.sqlite
 **/*.sqlite-shm
 **/*.sqlite-wal

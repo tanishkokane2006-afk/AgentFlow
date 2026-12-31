@@ -308,6 +308,49 @@ def test_document_search_validation_and_missing_store(tmp_path: Path):
     assert "seed_data.py" in missing_res["error"]
 
 
+def test_seed_data_vectors_only_and_flag_validation(monkeypatch):
+    import importlib.util
+    import sys
+
+    seed_path = Path(__file__).resolve().parents[1] / "scripts" / "seed_data.py"
+    spec = importlib.util.spec_from_file_location("seed_data_mod", seed_path)
+    assert spec is not None and spec.loader is not None
+    seed_mod = importlib.util.module_from_spec(spec)
+    sys.modules["seed_data_mod"] = seed_mod
+    try:
+        spec.loader.exec_module(seed_mod)
+
+        calls: list[tuple[str, Any]] = []
+        monkeypatch.setattr(seed_mod, "seed_supabase", lambda reset=False: (calls.append(("db", reset)) or (20, 8)))
+        monkeypatch.setattr(seed_mod, "seed_vectors", lambda skip_vectors=False: (calls.append(("vec", skip_vectors)) or 5))
+        monkeypatch.setattr(seed_mod, "close_client", lambda: calls.append(("close", None)))
+
+        # --vectors-only skips Supabase seeding and close_client entirely.
+        assert seed_mod.main(["--vectors-only"]) == 0
+        assert calls == [("vec", False)]
+
+        # Mutually exclusive flags are rejected.
+        with pytest.raises(SystemExit) as exc1:
+            seed_mod.main(["--vectors-only", "--skip-vectors"])
+        assert exc1.value.code == 2
+
+        with pytest.raises(SystemExit) as exc2:
+            seed_mod.main(["--vectors-only", "--reset"])
+        assert exc2.value.code == 2
+
+        # Existing default behavior preserved.
+        calls.clear()
+        assert seed_mod.main([]) == 0
+        assert calls == [("db", False), ("vec", False), ("close", None)]
+
+        # Existing --skip-vectors behavior preserved.
+        calls.clear()
+        assert seed_mod.main(["--skip-vectors"]) == 0
+        assert calls == [("db", False), ("vec", True), ("close", None)]
+    finally:
+        sys.modules.pop("seed_data_mod", None)
+
+
 def test_cosine_similarity_edge_cases():
     assert document_search.cosine_similarity([], []) == 0.0
     assert document_search.cosine_similarity([0.0, 0.0], [1.0, 2.0]) == 0.0
