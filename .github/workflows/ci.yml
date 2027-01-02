@@ -416,9 +416,14 @@ jobs:
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: "20"
+          node-version: "22.22.2"
           cache: npm
           cache-dependency-path: frontend/package-lock.json
+
+      - name: Print Node.js and npm versions
+        run: |
+          node --version
+          npm --version
 
       - name: Install frontend dependencies
         run: npm ci
