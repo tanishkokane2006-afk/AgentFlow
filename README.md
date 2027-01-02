@@ -163,6 +163,29 @@ docker compose -f docker-compose.yml -f docker-compose.local-db.yml --env-file .
 
 > Note: Docker does **not** run migrations automatically, and `postgrest` alone does not include Supabase Auth (`/auth/v1`). For `local-db`, apply `init_local_pg_roles.sql` and `000`–`006` manually to the local DB (see [backend/migrations/README.md](backend/migrations/README.md)), and point `LOCAL_SUPABASE_URL` at a local auth/PostgREST gateway (e.g., Supabase CLI / GoTrue) for end-to-end login testing.
 
+### Python Dependencies & Lockfile
+
+- `backend/requirements.txt` is the human-maintained dependency source.
+- `backend/requirements.lock` is a hashed lockfile generated for **Linux / Python 3.12** via `pip-tools` and is used by GitHub Actions CI and both Docker images (`backend/Dockerfile` and `backend/worker.Dockerfile`) with `pip install --require-hashes -r requirements.lock` (using pinned `pip==26.3.1`).
+- **Windows limitation:** `backend/requirements.lock` is **not** currently compatible with Windows `pip install --require-hashes` because it is compiled on Linux and omits Windows-only conditional dependencies such as `colorama` (required by `pytest`). Windows developers should install from `backend/requirements.txt`:
+
+```powershell
+backend\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
+```
+
+- **Updating dependencies:** Dependabot monitors `backend/requirements.txt`, but does **not** automatically regenerate `backend/requirements.lock`. Whenever `backend/requirements.txt` changes, regenerate the lockfile inside a disposable Python 3.12 Linux Docker container, then audit it with `pip-audit` and run the backend test suite:
+
+```powershell
+# 1. Regenerate hashed lockfile for Linux / Python 3.12
+docker run --rm -v "${PWD}\backend:/work" -w /work python:3.12-slim sh -c "pip install --no-cache-dir pip==26.3.1 pip-tools==7.7.0 && pip-compile --generate-hashes --no-emit-index-url --strip-extras --output-file=requirements.lock requirements.txt"
+
+# 2. Audit the lockfile with pip-audit (no advisories suppressed)
+docker run --rm -v "${PWD}\backend:/work:ro" -w /work python:3.12-slim sh -c "pip install --no-cache-dir pip==26.3.1 pip-audit==2.10.1 && pip-audit -r requirements.lock --strict --disable-pip"
+
+# 3. Verify clean install + backend tests against the lockfile
+docker run --rm -v "${PWD}:/repo-src:ro" python:3.12-slim sh -c "set -e; mkdir -p /work; tar -C /repo-src --exclude='.git' --exclude='node_modules' --exclude='.venv' --exclude='frontend/dist' --exclude='__pycache__' -cf - . | tar -C /work -xf -; cd /work/backend && pip install --no-cache-dir pip==26.3.1 && pip install --no-cache-dir --require-hashes -r requirements.lock && pip check && pytest -q"
+```
+
 ### Run Tests & Build
 
 ```powershell

@@ -10,8 +10,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app/backend
 
-COPY backend/requirements.txt ./requirements.txt
-RUN pip install -r requirements.txt \
+COPY backend/requirements.lock ./requirements.lock
+RUN pip install --no-cache-dir pip==26.3.1 \
+    && pip install --require-hashes -r requirements.lock \
     && if [ "$INSTALL_REDIS" = "true" ]; then pip install "redis>=5.0.0"; fi
 
 RUN groupadd --gid 10001 appuser \
