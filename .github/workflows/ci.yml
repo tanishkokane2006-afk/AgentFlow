@@ -34,6 +34,184 @@ jobs:
       - name: Run backend test suite
         run: pytest -v
 
+  postgres-integration:
+    name: PostgreSQL 17 integration
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: agentflow_ci
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: agentflow_ci_only
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d agentflow_ci"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      PGHOST: 127.0.0.1
+      PGPORT: "5432"
+      PGUSER: postgres
+      PGPASSWORD: agentflow_ci_only
+      PGDATABASE: agentflow_ci
+      PGRST_JWT_SECRET: ci-disposable-local-jwt-secret-32chars-min
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: python -m pip install --upgrade pip && pip install -r requirements.txt
+
+      - name: Wait for PostgreSQL 17 and verify psql client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client >/dev/null
+          for i in $(seq 1 30); do
+            if psql -v ON_ERROR_STOP=1 -c "SELECT version();" >/dev/null 2>&1; then
+              psql -v ON_ERROR_STOP=1 -c "SELECT version();"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "PostgreSQL 17 did not become ready in time." >&2
+          exit 1
+
+      - name: Initialize local disposable role stubs and apply migrations 000..006
+        run: |
+          for file in \
+            backend/scripts/init_local_pg_roles.sql \
+            backend/migrations/000_base_schema.up.sql \
+            backend/migrations/001_async_task_statuses.up.sql \
+            backend/migrations/002_worker_leases.up.sql \
+            backend/migrations/002_worker_claim_rpc.up.sql \
+            backend/migrations/003_approval_resume.up.sql \
+            backend/migrations/004_events_logs_outbox.up.sql \
+            backend/migrations/004_events_outbox_rpc.up.sql \
+            backend/migrations/005_task_version.up.sql \
+            backend/migrations/006_observability_and_retention.up.sql
+          do
+            echo "::group::Apply $file"
+            psql -v ON_ERROR_STOP=1 -f "$file"
+            echo "::endgroup::"
+          done
+
+      - name: Run smoke_pg17.sql (13 RPCs, task_version trigger, outbox reconstruction)
+        run: psql -v ON_ERROR_STOP=1 -f backend/scripts/smoke_pg17.sql
+
+      - name: Run verify_pg17_ci.sql (RLS, ACLs, 15 RPCs, compat, 006 RPCs)
+        run: psql -v ON_ERROR_STOP=1 -f backend/scripts/verify_pg17_ci.sql
+
+      - name: Verify concurrent two-session SKIP LOCKED claiming
+        run: |
+          psql -v ON_ERROR_STOP=1 -c "
+            SELECT public.create_task_with_outbox(
+              'ci_conc_1', 'sess_conc', '00000000-0000-0000-0000-0000000000cc'::uuid,
+              'Concurrent claim test', 8, 3, 'ci-conc-idem-1'
+            );
+          " >/dev/null
+          psql -v ON_ERROR_STOP=1 -At -c "
+            BEGIN;
+            SELECT task_id FROM public.claim_next_task('ci-worker-a', 60);
+            SELECT pg_sleep(1.5);
+            COMMIT;
+          " > /tmp/claim_a.txt &
+          pid_a=$!
+          sleep 0.25
+          psql -v ON_ERROR_STOP=1 -At -c "
+            SELECT task_id FROM public.claim_next_task('ci-worker-b', 60);
+          " > /tmp/claim_b.txt
+          wait "$pid_a"
+          winners=$( { grep -c '^ci_conc_1$' /tmp/claim_a.txt /tmp/claim_b.txt || true; } | awk -F: '{s+=$2} END {print s+0}' )
+          echo "Claim A: $(cat /tmp/claim_a.txt) | Claim B: $(cat /tmp/claim_b.txt) | Winners: $winners"
+          test "$winners" -eq 1
+          # Clean up concurrency test rows in FK-safe order (audit rows RESTRICT tasks deletion).
+          psql -v ON_ERROR_STOP=1 -c "
+            DELETE FROM public.outbox_events WHERE task_id = 'ci_conc_1';
+            DELETE FROM public.task_events WHERE task_id = 'ci_conc_1';
+            DELETE FROM public.tasks WHERE task_id = 'ci_conc_1';
+          " >/dev/null
+
+      - name: Verify worker schema readiness against disposable PostgREST v12.2.3
+        run: |
+          docker run -d --name agentflow-ci-pgrst --network host \
+            -e PGRST_DB_URI="postgres://${PGUSER}:${PGPASSWORD}@127.0.0.1:${PGPORT}/${PGDATABASE}" \
+            -e PGRST_DB_SCHEMAS=public \
+            -e PGRST_DB_ANON_ROLE=anon \
+            -e PGRST_JWT_SECRET="${PGRST_JWT_SECRET}" \
+            postgrest/postgrest:v12.2.3
+          trap 'docker rm -f agentflow-ci-pgrst >/dev/null 2>&1 || true' EXIT
+          ready=0
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:3000/ >/dev/null; then
+              ready=1
+              break
+            fi
+            sleep 0.5
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "PostgREST did not become ready in time." >&2
+            docker logs agentflow-ci-pgrst >&2 || true
+            exit 1
+          fi
+          python - <<'PY'
+          import base64, hashlib, hmac, json, os, sys
+          sys.path.insert(0, "backend")
+          from postgrest import SyncPostgrestClient
+          from app.tasks.repository import TaskRepository
+          from app.worker import verify_worker_schema_ready
+
+          def b64u(b: bytes) -> str:
+              return base64.urlsafe_b64encode(b).rstrip(b"=").decode("ascii")
+
+          secret = os.environ["PGRST_JWT_SECRET"].encode("utf-8")
+          h = b64u(json.dumps({"alg": "HS256", "typ": "JWT"}).encode("utf-8"))
+          p = b64u(json.dumps({"role": "service_role", "iat": 1700000000, "exp": 2000000000}).encode("utf-8"))
+          sig = b64u(hmac.new(secret, f"{h}.{p}".encode("ascii"), hashlib.sha256).digest())
+          client = SyncPostgrestClient(
+              "http://127.0.0.1:3000",
+              headers={"Authorization": f"Bearer {h}.{p}.{sig}"},
+          )
+          verify_worker_schema_ready(TaskRepository(db_provider=lambda: client))
+          print("[OK] verify_worker_schema_ready() passed against PostgREST v12.2.3")
+          PY
+          count=$(psql -v ON_ERROR_STOP=1 -At -c "SELECT count(*) FROM public.tasks;")
+          echo "tasks_row_count=$count"
+          test "$count" -eq 0
+
+      - name: Validate full reverse migration rollback (006..000)
+        run: |
+          for file in \
+            backend/migrations/006_observability_and_retention.down.sql \
+            backend/migrations/005_task_version.down.sql \
+            backend/migrations/004_events_outbox_rpc.down.sql \
+            backend/migrations/004_events_logs_outbox.down.sql \
+            backend/migrations/003_approval_resume.down.sql \
+            backend/migrations/002_worker_claim_rpc.down.sql \
+            backend/migrations/002_worker_leases.down.sql \
+            backend/migrations/001_async_task_statuses.down.sql \
+            backend/migrations/000_base_schema.down.sql
+          do
+            echo "::group::Rollback $file"
+            psql -v ON_ERROR_STOP=1 -f "$file"
+            echo "::endgroup::"
+          done
+          tables=$(psql -v ON_ERROR_STOP=1 -At -c "SELECT count(*) FROM pg_tables WHERE schemaname = 'public';")
+          funcs=$(psql -v ON_ERROR_STOP=1 -At -c "SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public';")
+          triggers=$(psql -v ON_ERROR_STOP=1 -At -c "SELECT count(*) FROM information_schema.triggers WHERE trigger_schema = 'public';")
+          echo "ROLLBACK_LEFTOVERS: tables=$tables funcs=$funcs triggers=$triggers"
+          test "$tables" -eq 0
+          test "$funcs" -eq 0
+          test "$triggers" -eq 0
+
   frontend:
     name: Frontend test & build
     runs-on: ubuntu-latest
