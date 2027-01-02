@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 import hmac
+import logging
 from typing import Any
 
 import httpx
@@ -40,6 +41,8 @@ from app.schemas import (
     TaskSummary,
 )
 from app.tasks.pagination import InvalidCursorError
+
+logger = logging.getLogger("agentflow.api")
 
 
 def create_app(
@@ -95,6 +98,13 @@ def create_app(
         enable_checkpointer=settings.api_enable_checkpointer,
         use_atomic_rpcs=settings.api_use_atomic_rpcs,
     )
+    if not getattr(app.state.runner, "use_atomic_rpcs", settings.api_use_atomic_rpcs):
+        logger.warning(
+            "API_USE_ATOMIC_RPCS is false: API-originated task transitions "
+            "(create/approve/reject/cancel/retry) will use legacy REST writes and will NOT "
+            "emit task_events or outbox_events. Apply migrations 001..006 and set "
+            "API_USE_ATOMIC_RPCS=true for full atomic audit parity with the worker."
+        )
 
     def get_runner(request: Request) -> TaskRunner:
         return request.app.state.runner
@@ -262,7 +272,11 @@ def create_app(
                 message="Account created. Please check your email to confirm your account before signing in.",
             )
         except (AuthApiError, AuthError) as exc:
-            raise HTTPException(status_code=400, detail=getattr(exc, "message", str(exc)) or "Sign up failed.")
+            logger.warning("Signup failed (%s)", type(exc).__name__)
+            raise HTTPException(
+                status_code=400,
+                detail="Could not create account. Please check your details and try again.",
+            )
 
     @app.post("/auth/login", response_model=AuthTokenResponse)
     def login(payload: AuthCredentialsRequest) -> AuthTokenResponse:

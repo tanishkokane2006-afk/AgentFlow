@@ -181,3 +181,16 @@ def test_empty_rpc_response_raises_without_rest_fallback(monkeypatch):
     assert resp.status_code == 500
     assert len(db.rpc_calls) == 1
     assert db.table_calls == 0
+
+
+def test_atomic_audit_warning_emitted_only_when_flag_false(caplog):
+    import logging
+
+    with caplog.at_level(logging.WARNING, logger="agentflow.api"):
+        create_app(runner_override=TaskRunner(enable_checkpointer=False, use_atomic_rpcs=False))
+    assert any("API_USE_ATOMIC_RPCS is false" in rec.message for rec in caplog.records)
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="agentflow.api"):
+        create_app(runner_override=TaskRunner(enable_checkpointer=False, use_atomic_rpcs=True))
+    assert not any("API_USE_ATOMIC_RPCS is false" in rec.message for rec in caplog.records)

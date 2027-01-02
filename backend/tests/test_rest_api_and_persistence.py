@@ -117,6 +117,146 @@ def test_rest_api_handles_timeout_redirect_http_error_and_truncation():
     assert len(r_big["data"]) == rest_api.MAX_PREVIEW_CHARS
 
 
+def test_rest_api_streams_and_stops_immediately_at_byte_limit():
+    from contextlib import contextmanager
+
+    state = {"chunks_consumed": 0, "closed": False}
+
+    class FakeStreamResp:
+        status_code = 200
+        encoding = "utf-8"
+        headers = {"content-type": "text/plain"}
+
+        def iter_bytes(self):
+            for _ in range(10):  # 40 KB total > 16 KB cap
+                state["chunks_consumed"] += 1
+                yield b"x" * 4096
+
+    @contextmanager
+    def fake_stream(method, url, timeout, follow_redirects, headers):
+        assert method == "GET"
+        assert follow_redirects is False
+        try:
+            yield FakeStreamResp()
+        finally:
+            state["closed"] = True
+
+    rest_api.set_http_stream(fake_stream)
+    res = rest_api.execute_rest_api_call(
+        url="https://api.example.com/v1/huge",
+        allowlist=["https://api.example.com/v1"],
+    )
+    assert res["ok"] is True
+    assert res["truncated"] is True
+    assert len(res["data"]) == rest_api.MAX_PREVIEW_CHARS
+    # Byte 16385 arrives on chunk 5 (5 * 4096 = 20480); chunks 6..10 must NEVER be read.
+    assert state["chunks_consumed"] == 5
+    assert state["closed"] is True
+
+
+def test_rest_api_stream_normal_json_errors_and_redirect_skip_body():
+    from contextlib import contextmanager
+
+    # 1. Normal multi-chunk JSON
+    state = {"closed": False}
+
+    class JsonStreamResp:
+        status_code = 200
+        encoding = "utf-8"
+        headers = {"content-type": "application/json"}
+
+        def iter_bytes(self):
+            yield b'{"ok": true, '
+            yield b'"items": [1, 2]}'
+
+    @contextmanager
+    def ok_stream(*args, **kwargs):
+        try:
+            yield JsonStreamResp()
+        finally:
+            state["closed"] = True
+
+    rest_api.set_http_stream(ok_stream)
+    ok_res = rest_api.execute_rest_api_call(
+        url="https://api.example.com/v1/items",
+        allowlist=["https://api.example.com/v1"],
+    )
+    assert ok_res["ok"] is True
+    assert ok_res["truncated"] is False
+    assert ok_res["data"] == {"ok": True, "items": [1, 2]}
+    assert state["closed"] is True
+
+    # 2. Mid-stream ReadError closes stream cleanly
+    err_state = {"closed": False}
+
+    class BrokenStreamResp:
+        status_code = 200
+        encoding = "utf-8"
+        headers = {"content-type": "text/plain"}
+
+        def iter_bytes(self):
+            yield b"partial"
+            raise httpx.ReadError("stream interrupted")
+
+    @contextmanager
+    def broken_stream(*args, **kwargs):
+        try:
+            yield BrokenStreamResp()
+        finally:
+            err_state["closed"] = True
+
+    rest_api.set_http_stream(broken_stream)
+    err_res = rest_api.execute_rest_api_call(
+        url="https://api.example.com/v1/drop",
+        allowlist=["https://api.example.com/v1"],
+    )
+    assert err_res["ok"] is False
+    assert "ReadError" in err_res["error"]
+    assert err_state["closed"] is True
+
+    # 3. ConnectError opening stream
+    @contextmanager
+    def connect_fail(*args, **kwargs):
+        raise httpx.ConnectError("connection refused")
+        yield  # pragma: no cover
+
+    rest_api.set_http_stream(connect_fail)
+    conn_res = rest_api.execute_rest_api_call(
+        url="https://api.example.com/v1/down",
+        allowlist=["https://api.example.com/v1"],
+    )
+    assert conn_res["ok"] is False
+    assert "ConnectError" in conn_res["error"]
+
+    # 4. Redirect skips reading body bytes completely
+    redir_state = {"iter_called": False, "closed": False}
+
+    class RedirResp:
+        status_code = 302
+        encoding = "utf-8"
+        headers = {"location": "https://evil.example.org"}
+
+        def iter_bytes(self):
+            redir_state["iter_called"] = True
+            yield b"should never read"
+
+    @contextmanager
+    def redir_stream(*args, **kwargs):
+        try:
+            yield RedirResp()
+        finally:
+            redir_state["closed"] = True
+
+    rest_api.set_http_stream(redir_stream)
+    redir_res = rest_api.execute_rest_api_call(
+        url="https://api.example.com/v1/redir",
+        allowlist=["https://api.example.com/v1"],
+    )
+    assert redir_res["ok"] is False
+    assert redir_state["iter_called"] is False
+    assert redir_state["closed"] is True
+
+
 # ---------- Persistent SQLite Checkpoint survives restart ----------
 
 

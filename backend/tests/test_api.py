@@ -4,6 +4,8 @@ from typing import Any
 
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
+import pytest
+from supabase_auth.errors import AuthApiError, AuthError
 
 from app.agent import runner as runner_mod
 from app.agent.runner import TaskRunner
@@ -483,3 +485,29 @@ def test_db_query_blocks_user_and_auth_tables():
         res = db_query.execute_db_query(collection=forbidden)
         assert res["ok"] is False
         assert "Invalid table" in res["error"]
+
+
+@pytest.mark.parametrize(
+    "auth_exc",
+    [
+        AuthApiError("User already registered", 400, "user_already_exists"),
+        AuthError("Database error saving new user", "unexpected_failure"),
+    ],
+)
+def test_signup_sanitizes_internal_and_enumeration_auth_errors(monkeypatch, auth_exc):
+    from types import SimpleNamespace
+    import app.main as main_mod
+
+    class FailingAuth:
+        def sign_up(self, _creds):
+            raise auth_exc
+
+    monkeypatch.setattr(main_mod, "create_auth_client", lambda: SimpleNamespace(auth=FailingAuth()))
+    client, _ = _make_client([], monkeypatch, authenticated=False)
+
+    resp = client.post("/auth/signup", json={"email": "new@example.com", "password": "password123"})
+    assert resp.status_code == 400
+    body = resp.json()
+    assert body["detail"] == "Could not create account. Please check your details and try again."
+    assert "already registered" not in body["detail"].lower()
+    assert "database error" not in body["detail"].lower()
